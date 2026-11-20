@@ -1106,7 +1106,16 @@
 
   /* 工業ライン（第2区）: 左ペイン＋グリッド＋パレット。色はトークンのみ、角丸3px */
   body:not(.strip) .indwrap{display:flex;gap:var(--sp-3);align-items:flex-start;}
-  body:not(.strip) .indpane{width:250px;flex:none;display:flex;flex-direction:column;gap:var(--sp-2);}
+  body:not(.strip) .indpane{width:208px;flex:none;display:flex;flex-direction:column;gap:var(--sp-2);}
+  body:not(.strip) .inditems{display:flex;flex-direction:column;gap:var(--sp-1);margin-top:var(--sp-1);}
+  body:not(.strip) .inditem{display:flex;justify-content:space-between;align-items:baseline;gap:var(--sp-2);width:100%;box-sizing:border-box;text-align:left;background:var(--ide-panel2);border:1px solid var(--ide-line);border-radius:3px;padding:var(--sp-1) var(--sp-2);color:var(--ide-ink);cursor:pointer;font:inherit;}
+  body:not(.strip) .inditem .nm{font-weight:700;font-size:12px;white-space:nowrap;}
+  body:not(.strip) .inditem.lock{flex-direction:column;align-items:flex-start;gap:0;}
+  body:not(.strip) .inditem .pr{font-family:var(--mono);font-size:12px;}
+  body:not(.strip) .inditem.on{border-color:#FFD94D;}
+  body:not(.strip) div.inditem{cursor:default;}
+  body:not(.strip) .inditem.lock{opacity:.55;}
+  body:not(.strip) .inditemsub{padding:2px 2px 0;}
   body:not(.strip) .indmain{flex:1;min-width:0;}
   body:not(.strip) .indcard{background:var(--ide-panel);border:1px solid var(--ide-line);border-radius:3px;padding:var(--sp-2);}
   body:not(.strip) .indbig{font-family:var(--mono);font-size:22px;font-weight:700;}

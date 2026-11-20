@@ -437,7 +437,7 @@ function indResearchHTML(){
 }
 
 /* ---- 画面（第2区: ライン編集＋仕入れ。UX industry §1〜§6） ----
-   左ペイン = 品目カード/ラインの状態/点検リスト、右 = グリッド＋ドック。
+   メイン = 組み換えライン（グリッド＋ドック）、サイド = 品目シェルフ（縦陳列）/ラインの状態/点検リスト。
    編集はライブ反映（適用ボタンなし）。手が触るのは配置と配線だけ。
    猫の割り当て UI は作らない（意図 #6）。 */
 let indView = "line";   /* "line" | "market" */
@@ -965,11 +965,27 @@ function industryPanelHTML(){
   const kindOrder = ["inlet", "process", "board", "fab", "mount", "assemble", "integrate"];
   for(const k of kindOrder) if(k === "inlet" || needKinds.has(k)) chips += "<span class='indchip" + (haveKinds.has(k) ? "" : " miss") + "'>" + IND_MACHINES[k].name + "</span>";
   const targetInputs = Object.keys(IND_RECIPES[target].inputs).map(k => indItemName(k)).join("＋");
+  /* 品目シェルフ: サイドに縦陳列する（メインは組み換えライン） */
+  const selectable = new Set(indTargetOptions());
+  const shelfDepth: Record<string, number> = { process: 0, assemble: 1, mount: 2, integrate: 3 };
+  const shelfIds = Object.keys(IND_RECIPES)
+    .filter(id => !["frame", "kase", "panel", "board", "mounted", "ownchip"].includes(id))
+    .sort((a, b) => (shelfDepth[IND_RECIPES[a].machine] ?? 9) - (shelfDepth[IND_RECIPES[b].machine] ?? 9));
+  if(!shelfIds.includes(target)) shelfIds.unshift(target);
+  let shelf = "";
+  for(const id of shelfIds){
+    const r = IND_RECIPES[id];
+    if(!selectable.has(id)){
+      let gate = IND_RECIPE_RESEARCH[id] || "";
+      if(!gate) for(const k of indKindsFor(id)) if(!indKindUnlocked(k)){ gate = IND_KIND_RESEARCH[k] || ""; break; }
+      shelf += "<div class='inditem lock'><span class='nm'>" + esc(r.name) + "</span><span class='ds'>" + esc(IND_RESEARCH_NAME[gate] || "") + "で解放</span></div>";
+      continue;
+    }
+    shelf += "<button class='inditem" + (id === target ? " on" : "") + "' onclick='indSetTarget(\"" + id + "\")'><span class='nm'>" + esc(r.name) + "</span><span class='pr'>" + fmt(Math.round(indItemPrice(id))) + "🪙</span></button>";
+    if(id === target) shelf += "<div class='inditemsub'><div class='ds'>材料: " + esc(targetInputs) + "</div><div style='margin-top:2px'>" + chips + "</div></div>";
+  }
   let left = "<div class='indpane'>" +
-    "<div class='indcard'><div class='ds'>品目</div><div class='indbig'>" + esc(IND_RECIPES[target].name) + "</div>" +
-    "<div class='ds'>売価 " + fmt(Math.round(indItemPrice(target))) + "🪙（材料: " + esc(targetInputs) + "）</div>" +
-    "<div style='margin:4px 0'>" + chips + "</div>" +
-    "<select onchange='indSetTarget(this.value)'>" + indTargetOptions().map(id => "<option value='" + id + "'" + (id === target ? " selected" : "") + ">" + esc(IND_RECIPES[id].name) + "</option>").join("") + "</select></div>" +
+    "<div class='indcard'><div class='ds'>品目</div><div class='inditems'>" + shelf + "</div></div>" +
     "<div class='indcard'><div class='ds'>ラインの状態</div>" +
     "<div class='indbig'>" + fmtDec(ship, 1) + "<small>/分</small></div>" +
     "<div class='ds'>出荷レート（売上 約 " + fmt(Math.round(earnPer)) + "🪙/分・累計 " + fmt(st.earned) + "🪙）</div>" +
