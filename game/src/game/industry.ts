@@ -29,8 +29,39 @@ const IND_MACHINES = {
   mount:    { name: "搭載機",   rate: 6,        exit: "cat"  },
   fab:      { name: "製造機",   rate: 3,        exit: "cat"  },
   integrate:{ name: "統合機",   rate: 2,        exit: "cat"  },
+  /* 複合機（圧縮、LD r6 §1.3）: レートは元の区間の律速 ×0.9、出口は最後の機械に合わせる */
+  pg:       { name: "加工組立機", rate: 7.2,      exit: "cat"  },
+  bm:       { name: "基板搭載機", rate: 5.4,      exit: "cat"  },
+  sc:       { name: "半導体統合機", rate: 2.7,    exit: "cat"  },
   outlet:   { name: "出荷口",   rate: Infinity, exit: null   },
 };
+/* 複合機の中身（[前段, 後段]）。入力は元の区間の入力そのまま:
+   後段レシピの入力のうち前段の製品は、前段レシピの入力に展開する */
+const IND_COMPOSITES = { pg: ["process", "assemble"], bm: ["board", "mount"], sc: ["fab", "mount"] };
+function indCompositeInputs(kind: string, recipeId: string){
+  const seg = IND_COMPOSITES[kind];
+  if(!seg) return null;
+  const r = IND_RECIPES[recipeId];
+  if(!r || r.machine !== seg[1]) return null;
+  const inputs: Record<string, number> = {};
+  let usesSeg = false;
+  for(const item in r.inputs){
+    const ir = IND_RECIPES[item];
+    if(ir && ir.machine === seg[0]){
+      usesSeg = true;
+      for(const raw in ir.inputs) inputs[raw] = (inputs[raw] || 0) + ir.inputs[raw] * r.inputs[item];
+    } else inputs[item] = (inputs[item] || 0) + r.inputs[item];
+  }
+  return usesSeg ? inputs : null;
+}
+/* マシンが実際に消費する入力（複合機は展開済み、通常機はレシピそのまま） */
+function indEffInputs(m: IndMachine){
+  if(!m || !m.recipe) return null;
+  const comp = indCompositeInputs(m.kind, m.recipe);
+  if(comp) return comp;
+  const r = IND_RECIPES[m.recipe];
+  return r ? r.inputs : null;
+}
 /* 段階係数（価値の累積、LD r6 §4.3）: 品の価値 = 入力価値の合計 × 係数 */
 const IND_STAGE_COEF = { process: 1.5, board: 1.6, mount: 1.7, fab: 2.2, assemble: 1.6, integrate: 1.8 };
 
@@ -158,7 +189,8 @@ function indComputeFlows(st: IndustryState): IndFlows {
         let v = Math.min(cap, mf.get(src.id) || 0);
         /* 行き先の受け入れ: 処理機はその入力の必要ぶんまで、出荷口は無制限 */
         if(dst.kind !== "outlet" && dst.recipe){
-          const need = (IND_RECIPES[dst.recipe].inputs[linkItem[i]] || 0);
+          const effD = indEffInputs(dst);
+          const need = effD ? (effD[linkItem[i]] || 0) : 0;
           if(!need) v = 0;
           else {
             const sib = inLinks.get(dst.id).filter(j => linkItem[j] === linkItem[i]);
@@ -175,10 +207,11 @@ function indComputeFlows(st: IndustryState): IndFlows {
         let v = indMachineRate(m);
         if(m.kind === "inlet" && (st.stock[m.item] || 0) <= 0) v = 0;   /* 在庫が尽きた仕入れ口は流れない */
         if(m.kind !== "inlet" && m.recipe){
-          const r = IND_RECIPES[m.recipe];
-          for(const item in r.inputs){
+          const effM = indEffInputs(m);
+          if(!effM) v = 0;
+          else for(const item in effM){
             const inflow = inLinks.get(m.id).filter(j => linkItem[j] === item).reduce((a, j) => a + lf[j], 0);
-            v = Math.min(v, inflow / r.inputs[item]);
+            v = Math.min(v, inflow / effM[item]);
           }
         } else if(m.kind !== "inlet") v = 0;
         const outSum = outLinks.get(m.id).reduce((a, j) => a + lf[j], 0);
@@ -242,10 +275,10 @@ function indComputeFlows(st: IndustryState): IndFlows {
     if(v >= rate - 1e-9){ sig.set(m.id, null); continue; }
     if(!canShip.has(m.id) && (inLinks.get(m.id).length > 0 || (m.hold || 0) > 0)){ sig.set(m.id, "over"); continue; }
     let inLimit = Infinity;
-    const r = IND_RECIPES[m.recipe];
-    for(const item in r.inputs){
+    const effS = indEffInputs(m) || {};
+    for(const item in effS){
       const inflow = inLinks.get(m.id).filter(j => linkItem[j] === item).reduce((a, j) => a + res.lf[j], 0);
-      inLimit = Math.min(inLimit, inflow / r.inputs[item]);
+      inLimit = Math.min(inLimit, inflow / effS[item]);
     }
     const outLimit = outLinks.get(m.id).reduce((a, j) => a + res.lf[j], 0);
     /* 空 = 入力が「下流が受けられる量」も「定格」も下回っている（真の飢え）。
@@ -294,11 +327,12 @@ function industryTick(sec){
     if(m.kind === "inlet" || m.kind === "outlet" || !m.recipe) continue;
     const want = (flows.mf.get(m.id) || 0) / 60 * sec;
     if(want <= 0) continue;
-    const r = IND_RECIPES[m.recipe];
+    const effT = indEffInputs(m);
+    if(!effT) continue;
     let can = want;
-    for(const item in r.inputs) can = Math.min(can, (m.buf[item] || 0) / r.inputs[item]);
+    for(const item in effT) can = Math.min(can, (m.buf[item] || 0) / effT[item]);
     if(can <= 0) continue;
-    for(const item in r.inputs) m.buf[item] = Math.max(0, (m.buf[item] || 0) - can * r.inputs[item]);
+    for(const item in effT) m.buf[item] = Math.max(0, (m.buf[item] || 0) - can * effT[item]);
     m.hold += can;
   }
   /* 搬送: リンクに沿って hold → 下流の入力バッファへ（満杯なら上流だけ止まる） */
@@ -350,9 +384,20 @@ function indBuyMaterial(matId, qty){
 }
 
 /* ---- 編集の基礎操作（第2区の画面が使う。配置は無料・即時・可逆） ---- */
+/* そのマシンにそのレシピを設定できるか（複合機は中身の後段レシピ＋展開可能性で判定） */
+function indMachineRecipeOk(m, recipeId){
+  const r = IND_RECIPES[recipeId];
+  if(!r || !m) return false;
+  if(IND_COMPOSITES[m.kind]){
+    if(!indKindUnlocked(m.kind)) return false;
+    if(!indCompositeInputs(m.kind, recipeId)) return false;
+    const need = IND_RECIPE_RESEARCH[recipeId];
+    return !need || indResearchDone(need);
+  }
+  return r.machine === m.kind && indRecipeUnlocked(recipeId);
+}
 function indSetRecipe(m, recipeId){
-  if(!m || !IND_RECIPES[recipeId] || IND_RECIPES[recipeId].machine !== m.kind) return false;
-  if(!indRecipeUnlocked(recipeId)) return false;   /* 深い製品はレシピ研究が要る */
+  if(!m || !indMachineRecipeOk(m, recipeId)) return false;
   m.recipe = recipeId; return true;
 }
 function indSetInletItem(m, matId){
@@ -419,7 +464,7 @@ function indBuyLand(){
 }
 function indGrid(st: IndustryState){ const L = IND_LANDS[Math.min(st.landTier, IND_LANDS.length) - 1] || IND_LANDS[0]; return { w: L.w, h: L.h }; }
 /* マシンの解放（研究で解放。未解放はパレットにシルエットで出す） */
-const IND_KIND_RESEARCH = { board: "board", mount: "mount", fab: "fab", integrate: "integrate" };
+const IND_KIND_RESEARCH = { board: "board", mount: "mount", fab: "fab", integrate: "integrate", pg: "comp_pg", bm: "comp_bm", sc: "comp_sc" };
 function indKindUnlocked(kind: string){
   const r = IND_KIND_RESEARCH[kind];
   return !r || !!(S.indResearch && S.indResearch[r]);
@@ -440,6 +485,10 @@ const IND_RESEARCH_DEFS: IndResearchDef[] = [
   { id: "rocket",      name: "ロケット",       cost: 80,  requires: ["satellite"],                 unlocks: "ロケットのレシピ" },
   { id: "spaceship",   name: "宇宙船",         cost: 120, requires: ["rocket"],                    unlocks: "宇宙船のレシピ" },
   { id: "stardrone",   name: "星間ドローン",   cost: 160, requires: ["spaceship"],                 unlocks: "星間ドローンのレシピ" },
+  /* 圧縮側（LD r6 §3.3、合計 130P。ツリー全体では 782P） */
+  { id: "comp_pg",     name: "加工組立の複合化", cost: 25, requires: [],                            unlocks: "加工組立機" },
+  { id: "comp_bm",     name: "基板搭載の複合化", cost: 40, requires: ["mount"],                     unlocks: "基板搭載機" },
+  { id: "comp_sc",     name: "半導体統合の複合化", cost: 65, requires: ["fab"],                       unlocks: "半導体統合機" },
 ];
 const IND_RESEARCH_NAME = {};
 for(const d of IND_RESEARCH_DEFS) IND_RESEARCH_NAME[d.id] = d.name;
@@ -530,7 +579,7 @@ function indPlace(kind: string, x: number, y: number){
   const m = indNewMachine(st, kind, x, y);
   if(kind === "inlet") m.item = "metal";
   else if(kind !== "outlet"){
-    const first = Object.keys(IND_RECIPES).find(id => IND_RECIPES[id].machine === kind && indRecipeUnlocked(id));
+    const first = Object.keys(IND_RECIPES).find(id => indMachineRecipeOk(m, id));
     m.recipe = first || null;
   }
   indSelM = m.id; indSelL = -1;
@@ -561,7 +610,8 @@ function indCanLink(st: IndustryState, fromM: IndMachine, toM: IndMachine){
   if(st.links.some(l => l.from === fromM.id && l.to === toM.id)) return false;
   if(toM.kind === "outlet") return true;
   if(!toM.recipe) return false;
-  return (IND_RECIPES[toM.recipe].inputs[item] || 0) > 0;
+  const effC = indEffInputs(toM);
+  return !!effC && (effC[item] || 0) > 0;
 }
 function indAddLink(fromId: number, toId: number){
   const st = industryEnsure(); if(!st) return false;
@@ -578,6 +628,61 @@ function indPalPick(kind: string){
   renderPanel();
 }
 function indSelectMachine(id: number){ indSelM = id; indSelL = -1; renderPanel(); }
+/* 複合機への置き換え（圧縮の操作、LD r6 §1.3）: 後段マシン b の詳細から実行する。
+   候補になるのは「前段の製品が単一の前段マシンから来ていて、その前段の出力が
+   b にだけ向かっている」区間だけ（扇形や複数供給は手作業の組み換えに残す） */
+function indReplacementFor(b){
+  const st = S.industry;
+  if(!st || !b || !b.recipe) return null;
+  for(const ck in IND_COMPOSITES){
+    const seg = IND_COMPOSITES[ck];
+    if(seg[1] !== b.kind || !indKindUnlocked(ck)) continue;
+    if(!indCompositeInputs(ck, b.recipe)) continue;
+    const segItems = Object.keys(IND_RECIPES[b.recipe].inputs).filter(it => IND_RECIPES[it] && IND_RECIPES[it].machine === seg[0]);
+    if(segItems.length !== 1) continue;
+    const suppliers = new Set<number>();
+    for(const l of st.links){
+      if(l.to !== b.id) continue;
+      const a = indMachineById(st, l.from);
+      if(a && a.kind === seg[0] && a.recipe === segItems[0]) suppliers.add(a.id);
+    }
+    if(suppliers.size !== 1) continue;
+    const a = indMachineById(st, [...suppliers][0]);
+    if(!a) continue;
+    if(st.links.some(l => l.from === a.id && l.to !== b.id)) continue;   /* 前段の出力が他にも向かっていたら対象外 */
+    return { compKind: ck, a };
+  }
+  return null;
+}
+function indReplace(aId: number, bId: number, compKind: string){
+  const st = industryEnsure(); if(!st) return false;
+  const a = indMachineById(st, aId), b = indMachineById(st, bId);
+  if(!a || !b) return false;
+  const chk = indReplacementFor(b);
+  if(!chk || chk.a.id !== aId || chk.compKind !== compKind) return false;
+  indSnapshot();
+  const comp = indNewMachine(st, compKind, a.x, a.y);
+  comp.recipe = b.recipe;
+  comp.hold = b.hold || 0;   /* 後段の出力在庫だけ引き継ぐ（中間品は複合機の内部に畳まれる） */
+  const newLinks: IndLink[] = [];
+  const seen = new Set<string>();
+  for(const l of st.links){
+    if(l.from === aId && l.to === bId) continue;
+    if(l.from === aId) continue;   /* 前段の出力リンクは内部化される */
+    let from = l.from, to = l.to;
+    if(to === aId || to === bId) to = comp.id;
+    if(from === bId) from = comp.id;
+    const key = from + ">" + to;
+    if(from === to || seen.has(key)) continue;
+    seen.add(key);
+    newLinks.push({ from, to });
+  }
+  st.links = newLinks;
+  st.machines = st.machines.filter(m => m.id !== aId && m.id !== bId);
+  indSelM = comp.id; indSelL = -1;
+  save(); renderPanel();
+  return true;
+}
 function indSetRecipeUI(id: number, recipe: string){
   const st = industryEnsure(); if(!st) return;
   const m = indMachineById(st, id); if(!m) return;
@@ -847,6 +952,7 @@ function industryPanelHTML(){
     { name: "加工・組立", kinds: ["process", "assemble"] },
     { name: "基板・搭載", kinds: ["board", "mount"] },
     { name: "製造・統合", kinds: ["fab", "integrate"] },
+    { name: "複合機", kinds: ["pg", "bm", "sc"] },
     { name: "出口", kinds: ["outlet"] },
   ];
   let pal = "<div class='indpal'>";
@@ -881,11 +987,16 @@ function industryPanelHTML(){
     if(selM.kind === "inlet"){
       detail += "<div>扱う資材: " + IND_MATS.map(mat => "<button class='indchipbtn" + (selM.item === mat.id ? " on" : "") + "' onclick='indSetItemUI(" + selM.id + ",\"" + mat.id + "\")'>" + esc(mat.name) + "（在庫 " + fmt(Math.floor(st.stock[mat.id] || 0)) + "）</button>").join("") + "</div>";
     } else if(selM.recipe || (selM.kind !== "outlet")){
-      const recipes = Object.keys(IND_RECIPES).filter(id => IND_RECIPES[id].machine === selM.kind);
-      if(recipes.length) detail += "<div>作る品: " + recipes.map(id => indRecipeUnlocked(id)
+      const seg = IND_COMPOSITES[selM.kind];
+      const baseKind = seg ? seg[1] : selM.kind;
+      const recipes = Object.keys(IND_RECIPES).filter(id => IND_RECIPES[id].machine === baseKind && (!seg || indCompositeInputs(selM.kind, id)));
+      if(recipes.length) detail += "<div>作る品: " + recipes.map(id => indMachineRecipeOk(selM, id)
         ? "<button class='indchipbtn" + (selM.recipe === id ? " on" : "") + "' onclick='indSetRecipeUI(" + selM.id + ",\"" + id + "\")'>" + esc(IND_RECIPES[id].name) + "</button>"
         : "<span class='indchip miss'>" + esc(IND_RECIPES[id].name) + "（" + esc(IND_RESEARCH_NAME[IND_RECIPE_RESEARCH[id]] || "") + "で解放）</span>").join("") + "</div>";
+      if(seg) detail += "<div class='ds'>複合機: " + esc(IND_MACHINES[seg[0]].name) + "＋" + esc(IND_MACHINES[seg[1]].name) + " を1台に圧縮（中間品は外に出ません）</div>";
     }
+    const rep = indReplacementFor(selM);
+    if(rep) detail += "<div><button class='buybtn' onclick='indReplace(" + rep.a.id + "," + selM.id + ",\"" + rep.compKind + "\")'>🔧 " + esc(IND_MACHINES[rep.compKind].name) + "に置き換える（" + esc(IND_MACHINES[rep.a.kind].name) + "＋" + esc(IND_MACHINES[selM.kind].name) + " → 1台・" + IND_MACHINES[rep.compKind].rate + "/分）</button></div>";
     if(selM.kind === "assemble" || selM.kind === "mount" || selM.kind === "fab" || selM.kind === "integrate"){
       const catLinks = st.links.filter((l, i) => l.from === selM.id && flows.isCat[i]).length;
       if(catLinks) detail += "<div class='ds'>運搬: 猫が運んでいます（自動）</div>";
