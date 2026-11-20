@@ -108,7 +108,13 @@ function indItemValue(id){
   return (_indValueMemo[id] = sum * (IND_STAGE_COEF[r.machine] || 1));
 }
 /* 品の売価（コイン）: 価値 × 仕事の桁。出荷口は届いた品をすべてこの値で売る */
-function indItemPrice(id){ return indItemValue(id) * workScale(); }
+/* 価格の錨（LD r6-economy §1）: 会社の自動収入率（/秒）×60 ÷ K。
+   仕事の桁の代わりに使う（両方掛けると桁を二重に数える）。
+   労働・イベント・工業自身の売上は autoIncomePerSec に入らないため
+   フィードバックループはない。下限 1 は開始直後の床 */
+const IND_ANCHOR_K = 750;
+function indAnchor(){ return Math.max(1, autoIncomePerSec() * 60 / IND_ANCHOR_K); }
+function indItemPrice(id){ return indItemValue(id) * indAnchor(); }
 
 /* ---- 解放と状態 ---- */
 function industryUnlocked(){ return (S.prestiges || 0) >= 1; }   /* 意図 #10: 初 EXIT のあと */
@@ -378,7 +384,7 @@ function industryTick(sec){
 }
 
 /* ---- 仕入れ（市場） ---- */
-function indMatPrice(matId){ const m = indMat(matId); return m ? m.price * workScale() : 0; }
+function indMatPrice(matId){ const m = indMat(matId); return m ? m.price * indAnchor() : 0; }
 function indBuyMaterial(matId, qty){
   const st = industryEnsure(); if(!st) return false;
   const cost = indMatPrice(matId) * qty;
