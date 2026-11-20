@@ -148,6 +148,7 @@ interface GameState {
   floor: FloorState | null;   /* 工場フロアの配置（null/欠落なら標準レイアウトを自動生成） */
   industry: IndustryState | null;   /* 工業ライン（モノづくり）: 会社単位で EXIT で畳む。null/欠落なら初 EXIT 後に始まりの形を生成 */
   indResearch: Record<string, number>;   /* 工業の研究（永続: EXIT でリセットしない、LD r6 §3.1） */
+  indHints: Record<string, number>;   /* 工業の一度きり案内と解放セレモニーの既読 (第5区) */
   today: DayStats;
   totals: Totals;
   flags: Record<string, any>;

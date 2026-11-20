@@ -203,6 +203,17 @@ function paintTabs(){
         x.appendChild(lk);
       }
       if(lk) lk.style.display = locked ? "" : "none";
+      /* 工業タブの 🆕 (解放セレモニー、初回表示まで) */
+      if(id === "industry"){
+        let nw = null;
+        for(const c of x.children) if(c.className === "tab-newic") nw = c;
+        const showNew = industryUnlocked() && !(S.indHints && S.indHints.seenTab);
+        if(showNew && !nw){
+          nw = document.createElement("span"); nw.className = "tab-newic"; nw.textContent = "🆕";
+          x.appendChild(nw);
+        }
+        if(nw) nw.style.display = showNew ? "" : "none";
+      }
     }
     if(layoutLive) layoutPaintActivity();
   }catch(e){}
@@ -398,6 +409,14 @@ function howtoHTML(){
     howtoNote("売却のとき、残っている研究P がこの会社で出した作品のジャンルへ本数の割合で入ります。知見 Lv ごとにそのジャンルの値段 +10%。"));
   h += foldSec("howto-subs", false, "🏢 子会社", "",
     howtoNote("本社と子会社は並列で稼ぎます。時代の需要ジャンルの子会社は売上の基礎レートが ×1.5 になります（時代の間は変わりません）。"));
+  h += foldSec("howto-industry", false, "🔧 工業ライン（2社目から）", "",
+    howtoNote("<b>1. 工業ラインってなに</b>: 会社を売却（EXIT）したあとに始まる、素材からモノを作る事業です。資材を買って、機械で加工・組立して、出荷口に届くとコインで売れます。会社の売却額（星屑）には入らない、コインだけの収入源です。") +
+    howtoNote("<b>2. 置く・つなぐ・作る品を変える</b>: パレットから機械を置き、配線モードで機械と機械をつなぎます。機械をクリックすると詳細が出て、作る品を変えられます。ドラッグで移動、編集はその場で流れに反映されます。") +
+    howtoNote("<b>3. 流れと猫</b>: 機械の出口には2種類あります。➡ の機械からはベルトで勝手に流れ、🐾 の機械からは猫が運びます（猫の割り当ては自動です）。運ぶ速さは距離で決まります。") +
+    howtoNote("<b>4. 溢れと空</b>: 機械の上の赤い点は「溢れ」＝下流が詰まって受け取れない合図。黄色い点は「空」＝材料が来ていない合図です。点検モードにすると、各機械の働き具合と無駄も見えます。") +
+    howtoNote("<b>5. 仕入れ</b>: 資材は「仕入れ」面で買います。在庫が尽きるとラインは止まります。各資材の「持ち時間」を見て、切れる前に買い足しましょう。") +
+    howtoNote("<b>6. 研究と土地</b>: 工業の研究は会社を売っても残ります。深い製品や複合機は研究で解放します。土地は会社ごとに買って広げるもので、広いほどたくさん置けます。") +
+    howtoNote("<b>7. 圧縮</b>: 複合機は2つの工程を1台にまとめた機械です。少しだけ遅くなる代わりに、場所と配線が空きます。空いた場所に次の複雑なラインを積むのが、工業の発展のしかたです。"));
   h += foldSec("howto-dust", false, "⭐ 星屑・特典・レガシー技術", "",
     howtoNote("星屑特典は永続特典（売却しても消えません）。生産倍率は通算の星屑で決まるので、使っても下がりません。") +
     howtoNote("レガシー技術を全部そろえると、星団の無限の使い道「恒久研究（星屑増幅）」が開きます。"));

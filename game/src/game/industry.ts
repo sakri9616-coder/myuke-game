@@ -320,6 +320,12 @@ function indLineState(){
 function industryTick(sec){
   const st = industryEnsure();
   if(!st) return;
+  /* 解放セレモニー（§5.7）: 初めて解放された時に日誌へ見出しを1行だけ */
+  if(S.indHints && !S.indHints.announced){
+    S.indHints.announced = 1;
+    try{ addLog("🔧 工房が使えるようになった！「工業」タブで素材からモノづくりができます"); }catch(e){}
+    save();
+  }
   const flows = indComputeFlows(st);
   const byId = new Map(st.machines.map(m => [m.id, m]));
   /* 生産: 入力バッファを消費して hold（出力在庫）へ */
@@ -889,11 +895,36 @@ function indWasteList(st: IndustryState, flows: IndFlows){
 }
 
 /* ---- パネル本体 ---- */
+function indDismissHint(id: string){
+  if(!S.indHints) S.indHints = {};
+  S.indHints[id] = 1;
+  save(); renderPanel();
+}
+/* 一度きり案内（§7）: 条件が初めて成り立った時に、タブの上へ1件だけ出す */
+function indHintHTML(flows){
+  const hints = S.indHints || {};
+  let id = "", text = "";
+  if(!hints.welcome){ id = "welcome"; text = "はじめての工業ライン！ 小さなラインがもう流れています。機械をクリックすると詳細、パレットから新しい機械を置けます。"; }
+  else if(!hints.over){
+    let hasOver = false;
+    flows.sig.forEach(v => { if(v === "over") hasOver = true; });
+    if(hasOver){ id = "over"; text = "「溢れ」が出ています。下流が詰まって受け取れない合図です。左の「点検リスト」か点検モードで場所が分かります。"; }
+  }
+  else if(!hints.comp && (indResearchDone("comp_pg") || indResearchDone("comp_bm") || indResearchDone("comp_sc"))){
+    id = "comp"; text = "複合機が使えます！ 2台の機械を1台に圧縮すると、場所と配線が空きます（少しだけ遅くなります）。後段の機械の詳細から置き換えられます。";
+  }
+  if(!id) return "";
+  return "<div class='indcard' style='margin-bottom:8px'>💡 " + esc(text) +
+    " <button class='indchipbtn' onclick='switchTab(\"howto\")'>📖 遊び方で読む</button>" +
+    " <button class='indchipbtn' onclick='indDismissHint(\"" + id + "\")'>わかった</button></div>";
+}
 function industryPanelHTML(){
   const st = industryEnsure();
   if(!st) return "<h3>🔧 工業</h3><div class='note'>初 EXIT のあとに始まる事業です</div>";
+  if(S.indHints && !S.indHints.seenTab){ S.indHints.seenTab = 1; save(); }   /* タブの 🆕 は初回表示で消える */
   const flows = indComputeFlows(st);
-  let h = "<h3>🔧 工業ライン</h3>";
+  let h = indHintHTML(flows);
+  h += "<h3>🔧 工業ライン</h3>";
   h += "<div class='floorbar' style='margin-bottom:6px'>" +
     "<button class='" + (indView === "line" ? "on" : "") + "' onclick='indSetView(\"line\")'>ライン編集</button>" +
     "<button class='" + (indView === "market" ? "on" : "") + "' onclick='indSetView(\"market\")'>仕入れ</button></div>";
