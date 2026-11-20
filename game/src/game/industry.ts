@@ -544,7 +544,7 @@ function industryTick(sec){
      リンク容量は上限として効く */
   {
     const stockSum = new Map<number, number>(), spaceOf = new Map<number, number>();
-    st.links.forEach((l, i) => {
+    st.links.forEach((l) => {
       const src = byId.get(l.from), dst = byId.get(l.to);
       if(!src || !dst || (dst.kind !== "gen" && dst.kind !== "genbig")) return;
       if((src.by || 0) <= 0) return;
