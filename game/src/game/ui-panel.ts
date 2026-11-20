@@ -1180,6 +1180,7 @@ function renderPanelInto(el){
       h += "<h3 style='margin-top:12px'>📚 ジャンル知見（会社を売っても残る）</h3>" +
         (rows ? "<div class='buygrid'>" + rows + "</div>" : "<div class='note' style='font-size:12px'>まだ知見はありません。作品を出して研究P を残したまま売却すると貯まります</div>");
     }
+    h += indResearchHTML();   /* 工業の研究（永続）: 初 EXIT 後に出現 */
     if(resDone) h += foldSec("resdone", false, "✅ 完了した研究", resDoneN+" 件", "<div class='feats'>"+resDone+"</div>");
   }
   if(currentTab === "stats"){

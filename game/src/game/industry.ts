@@ -136,6 +136,19 @@ function indComputeFlows(st: IndustryState): IndFlows {
   const runPass = (catCaps: number[] | null) => {
     const lf: number[] = st.links.map((_l, i) => isCat[i] ? (catCaps ? catCaps[i] : 1e9) : IND_FLOW_LINK_CAP);
     const mf = new Map<number, number>(machines.map(m => [m.id, indMachineRate(m)] as [number, number]));
+    /* 分岐の正規化: 送り手のフローの合計が本人のフローを超えたら比例で縮める。
+       これをしないと扇形分岐で各リンクが全量を約束し、tick 側で
+       「配線の追加順に早い者勝ち」の偏りが出る。リンク計算の直後と
+       マシン計算の直後の両方で掛け、mf と lf が互いに整合した状態で返す */
+    const normalize = () => {
+      for(const m of machines){
+        const outs = outLinks.get(m.id);
+        if(!outs.length) continue;
+        const sum = outs.reduce((a, j) => a + lf[j], 0);
+        const capF = mf.get(m.id) || 0;
+        if(sum > capF + 1e-9 && sum > 0){ const k = capF / sum; for(const j of outs) lf[j] *= k; }
+      }
+    };
     for(let iter = 0; iter < 24; iter++){
       /* リンク: 送り手のフローを、現行の配分比を保って割り当てる */
       for(let i = 0; i < st.links.length; i++){
@@ -155,6 +168,7 @@ function indComputeFlows(st: IndustryState): IndFlows {
         } else if(dst.kind !== "outlet") v = 0;
         lf[i] = Math.max(0, v);
       }
+      normalize();
       /* マシン: レート・入力の律速・出力の律速の最小 */
       for(const m of machines){
         if(m.kind === "outlet"){ mf.set(m.id, inLinks.get(m.id).reduce((a, j) => a + lf[j], 0)); continue; }
@@ -172,6 +186,7 @@ function indComputeFlows(st: IndustryState): IndFlows {
         else if(m.kind !== "inlet") v = 0;   /* 行き先のない処理機は流れない */
         mf.set(m.id, Math.max(0, v));
       }
+      normalize();
     }
     return { lf, mf };
   };
@@ -337,11 +352,31 @@ function indBuyMaterial(matId, qty){
 /* ---- 編集の基礎操作（第2区の画面が使う。配置は無料・即時・可逆） ---- */
 function indSetRecipe(m, recipeId){
   if(!m || !IND_RECIPES[recipeId] || IND_RECIPES[recipeId].machine !== m.kind) return false;
+  if(!indRecipeUnlocked(recipeId)) return false;   /* 深い製品はレシピ研究が要る */
   m.recipe = recipeId; return true;
 }
 function indSetInletItem(m, matId){
   if(!m || m.kind !== "inlet" || !indMat(matId)) return false;
   m.item = matId; return true;
+}
+
+/* 研究タブ内の工業の研究（永続）の節。会社の研究と並ぶが、こちらは EXIT で消えない */
+function indResearchHTML(){
+  if(!industryUnlocked()) return "";
+  let cards = "", done = "", doneN = 0;
+  for(const d of IND_RESEARCH_DEFS){
+    if(indResearchDone(d.id)){ done += "<span class='featchip done'>✅ " + d.name + "</span>"; doneN++; continue; }
+    const missing = d.requires.filter(r => !indResearchDone(r));
+    const locked = missing.length > 0;
+    cards += "<div class='item buy slim'><div><span class='nm'>" + d.name + "</span>" +
+      (locked ? " <span class='tagchip'>🔒 前提: " + missing.map(r => IND_RESEARCH_NAME[r]).join("・") + "</span>" : "") +
+      "<div class='ds'>解放: " + d.unlocks + "</div></div>" +
+      "<button class='buybtn' onclick='indBuyResearch(\"" + d.id + "\")'" + (!locked && S.rp >= d.cost ? "" : " disabled") + ">" + d.cost + " 研究P</button></div>";
+  }
+  let h = "<h3 style='margin-top:12px'>🔧 工業の研究（会社を売っても残る）</h3>";
+  h += cards ? "<div class='buygrid'>" + cards + "</div>" : "<div class='note' style='font-size:12px'>🎓 工業の研究はすべて済みました</div>";
+  if(done) h += "<div class='feats'>" + done + "</div>";
+  return h;
 }
 
 /* ---- 画面（第2区: ライン編集＋仕入れ。UX industry §1〜§6） ----
@@ -361,19 +396,75 @@ const IND_CELL = 60, IND_MS = 2;   /* セル px と マシンの占有 (2×2) */
 
 /* 土地（LD r6 §4.4: 1枚が広がる形。購入と拡張は第3区） */
 const IND_LANDS = [
-  { w: 14, h: 6,  price: 0 },
-  { w: 18, h: 9,  price: 8000 },
-  { w: 24, h: 9,  price: 32000 },
-  { w: 24, h: 12, price: 128000 },
-  { w: 30, h: 12, price: 512000 },
+  { w: 14, h: 6,  price: 0,      rank: 0 },
+  { w: 18, h: 9,  price: 8000,   rank: 3 },
+  { w: 24, h: 9,  price: 32000,  rank: 4 },
+  { w: 24, h: 12, price: 128000, rank: 5 },
+  { w: 30, h: 12, price: 512000, rank: 6 },
 ];
+/* 土地を広げる（LD r6 §4.4: 価格は仕事の桁連動、社格条件つき）。ラインは会社単位なので
+   landTier は S.industry の中にあり、EXIT で自動的に 1 へ戻る */
+function indLandPrice(tier: number){ return Math.round((IND_LANDS[tier - 1].price || 0) * workScale()); }
+function indBuyLand(){
+  const st = industryEnsure(); if(!st) return false;
+  const next = IND_LANDS[st.landTier];   /* 次の土地 (index = 現在の tier) */
+  if(!next) return false;
+  if(S.studioLv < next.rank) return false;
+  const price = indLandPrice(st.landTier + 1);
+  if(S.coins < price) return false;
+  S.coins -= price;
+  st.landTier += 1;
+  save(); renderPanel();
+  return true;
+}
 function indGrid(st: IndustryState){ const L = IND_LANDS[Math.min(st.landTier, IND_LANDS.length) - 1] || IND_LANDS[0]; return { w: L.w, h: L.h }; }
-/* マシンの解放（研究は第3区。ここでは基礎機械のみ配置可、深い機械はシルエット） */
+/* マシンの解放（研究で解放。未解放はパレットにシルエットで出す） */
 const IND_KIND_RESEARCH = { board: "board", mount: "mount", fab: "fab", integrate: "integrate" };
-const IND_RESEARCH_NAME = { board: "基板製造", mount: "チップ搭載", fab: "半導体製造", integrate: "統合組立" };
 function indKindUnlocked(kind: string){
   const r = IND_KIND_RESEARCH[kind];
   return !r || !!(S.indResearch && S.indResearch[r]);
+}
+/* ---- 工業の研究ツリー（LD r6 §3.2: 複雑化側 652P。永続 — EXIT でリセットしない。
+   支払いは会社の研究P。圧縮側 130P は第4区で複合機と一緒に定義する） ---- */
+interface IndResearchDef { id: string; name: string; cost: number; requires: string[]; unlocks: string }
+const IND_RESEARCH_DEFS: IndResearchDef[] = [
+  { id: "board",       name: "基板製造",       cost: 12,  requires: [],                            unlocks: "基板機" },
+  { id: "mount",       name: "チップ搭載",     cost: 20,  requires: ["board"],                     unlocks: "搭載機" },
+  { id: "integrate",   name: "統合組立",       cost: 35,  requires: ["mount"],                     unlocks: "統合機" },
+  { id: "fab",         name: "半導体製造",     cost: 50,  requires: ["mount"],                     unlocks: "製造機" },
+  { id: "cpu",         name: "CPU設計",        cost: 25,  requires: ["fab"],                       unlocks: "CPU のレシピ" },
+  { id: "gpu",         name: "GPU設計",        cost: 30,  requires: ["fab"],                       unlocks: "GPU のレシピ" },
+  { id: "motherboard", name: "マザーボード設計", cost: 25, requires: ["board", "integrate"],        unlocks: "マザーボードのレシピ" },
+  { id: "pc",          name: "フル自社PC",     cost: 45,  requires: ["integrate", "cpu", "gpu", "motherboard"], unlocks: "フル自社PC のレシピ" },
+  { id: "satellite",   name: "人工衛星",       cost: 50,  requires: ["integrate", "fab"],          unlocks: "人工衛星のレシピ" },
+  { id: "rocket",      name: "ロケット",       cost: 80,  requires: ["satellite"],                 unlocks: "ロケットのレシピ" },
+  { id: "spaceship",   name: "宇宙船",         cost: 120, requires: ["rocket"],                    unlocks: "宇宙船のレシピ" },
+  { id: "stardrone",   name: "星間ドローン",   cost: 160, requires: ["spaceship"],                 unlocks: "星間ドローンのレシピ" },
+];
+const IND_RESEARCH_NAME = {};
+for(const d of IND_RESEARCH_DEFS) IND_RESEARCH_NAME[d.id] = d.name;
+function indResearchDef(id: string){ return IND_RESEARCH_DEFS.find(d => d.id === id) || null; }
+function indResearchDone(id: string){ return !!(S.indResearch && S.indResearch[id]); }
+function indCanResearch(id: string){
+  const d = indResearchDef(id);
+  return !!d && !indResearchDone(id) && d.requires.every(r => indResearchDone(r));
+}
+function indBuyResearch(id: string){
+  const d = indResearchDef(id);
+  if(!d || !indCanResearch(id) || S.rp < d.cost) return false;
+  S.rp -= d.cost;
+  if(!S.indResearch) S.indResearch = {};
+  S.indResearch[id] = 1;
+  save(); renderPanel();
+  return true;
+}
+/* レシピ自体の門（機械が解放済みでも、深い製品はレシピ研究が要る） */
+const IND_RECIPE_RESEARCH = { cpu: "cpu", gpu: "gpu", motherboard: "motherboard", pc: "pc", satellite: "satellite", rocket: "rocket", spaceship: "spaceship", stardrone: "stardrone" };
+function indRecipeUnlocked(itemId: string){
+  const r = IND_RECIPES[itemId];
+  if(!r || !indKindUnlocked(r.machine)) return false;
+  const need = IND_RECIPE_RESEARCH[itemId];
+  return !need || indResearchDone(need);
 }
 function indSetView(v){ indView = v; renderPanel(); }
 function indBuyUI(matId, qty){ if(indBuyMaterial(matId, qty)) renderPanel(); }
@@ -397,6 +488,7 @@ function indKindsFor(itemId, acc?: Set<string>): Set<string> {
 function indTargetOptions(){
   return Object.keys(IND_RECIPES).filter(id => {
     if(IND_RECIPES[id].machine === "process" && ["frame", "kase", "panel"].includes(id)) return false;   /* 純粋な部品は品目にしない */
+    if(!indRecipeUnlocked(id)) return false;
     for(const k of indKindsFor(id)) if(!indKindUnlocked(k)) return false;
     return true;
   });
@@ -431,13 +523,14 @@ function indOccupied(st: IndustryState, x: number, y: number, ignoreId?: number)
 }
 function indPlace(kind: string, x: number, y: number){
   const st = industryEnsure(); if(!st) return false;
+  if(!indKindUnlocked(kind)) return false;   /* 未解放の機械は置けない（パレットのシルエットと同じ門） */
   const g = indGrid(st);
   if(x < 0 || y < 0 || x + IND_MS > g.w || y + IND_MS > g.h || indOccupied(st, x, y)) return false;
   indSnapshot();
   const m = indNewMachine(st, kind, x, y);
   if(kind === "inlet") m.item = "metal";
   else if(kind !== "outlet"){
-    const first = Object.keys(IND_RECIPES).find(id => IND_RECIPES[id].machine === kind);
+    const first = Object.keys(IND_RECIPES).find(id => IND_RECIPES[id].machine === kind && indRecipeUnlocked(id));
     m.recipe = first || null;
   }
   indSelM = m.id; indSelL = -1;
@@ -789,7 +882,9 @@ function industryPanelHTML(){
       detail += "<div>扱う資材: " + IND_MATS.map(mat => "<button class='indchipbtn" + (selM.item === mat.id ? " on" : "") + "' onclick='indSetItemUI(" + selM.id + ",\"" + mat.id + "\")'>" + esc(mat.name) + "（在庫 " + fmt(Math.floor(st.stock[mat.id] || 0)) + "）</button>").join("") + "</div>";
     } else if(selM.recipe || (selM.kind !== "outlet")){
       const recipes = Object.keys(IND_RECIPES).filter(id => IND_RECIPES[id].machine === selM.kind);
-      if(recipes.length) detail += "<div>作る品: " + recipes.map(id => "<button class='indchipbtn" + (selM.recipe === id ? " on" : "") + "' onclick='indSetRecipeUI(" + selM.id + ",\"" + id + "\")'>" + esc(IND_RECIPES[id].name) + "</button>").join("") + "</div>";
+      if(recipes.length) detail += "<div>作る品: " + recipes.map(id => indRecipeUnlocked(id)
+        ? "<button class='indchipbtn" + (selM.recipe === id ? " on" : "") + "' onclick='indSetRecipeUI(" + selM.id + ",\"" + id + "\")'>" + esc(IND_RECIPES[id].name) + "</button>"
+        : "<span class='indchip miss'>" + esc(IND_RECIPES[id].name) + "（" + esc(IND_RESEARCH_NAME[IND_RECIPE_RESEARCH[id]] || "") + "で解放）</span>").join("") + "</div>";
     }
     if(selM.kind === "assemble" || selM.kind === "mount" || selM.kind === "fab" || selM.kind === "integrate"){
       const catLinks = st.links.filter((l, i) => l.from === selM.id && flows.isCat[i]).length;
@@ -807,7 +902,15 @@ function industryPanelHTML(){
   }
   detail += "</div>";
   h += "<div class='indwrap'>" + left + "<div class='indmain'>" +
-    "<div class='floorbar'><span>土地1（" + g.w + "×" + g.h + "）</span>" +
+    "<div class='floorbar'><span>土地" + st.landTier + "（" + g.w + "×" + g.h + "）</span>" +
+    (() => {
+      const next = IND_LANDS[st.landTier];
+      if(!next) return "<span class='ds'>これ以上は広げられません</span>";
+      const price = indLandPrice(st.landTier + 1);
+      const rankOk = S.studioLv >= next.rank;
+      return "<button onclick='indBuyLand()'" + (rankOk && S.coins >= price ? "" : " disabled") + ">🌱 土地を広げる（" + next.w + "×" + next.h + "） " + fmt(price) + "🪙</button>" +
+        (rankOk ? "" : "<span class='ds'>社格 Lv" + next.rank + " が必要</span>");
+    })() +
     "<button class='" + (indVerify ? "on" : "") + "' onclick='indToggleVerify()'>検証モード</button>" +
     "<button onclick='indUndo()'" + (indUndoStack.length ? "" : " disabled") + ">↩ 元に戻す</button>" +
     "<button onclick='indResetLine()'>標準に戻す</button></div>" +
