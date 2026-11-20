@@ -129,7 +129,7 @@ interface IndMachine { id: number; kind: string; x: number; y: number; recipe: s
 interface IndLink { from: number; to: number }
 interface IndustryState { machines: IndMachine[]; links: IndLink[]; seq: number; stock: Record<string, number>; sold: Record<string, number>; earned: number; coinAcc: number; landTier: number; target?: string }
 interface IndGenInfo { connected: boolean; eff: number; used: number }
-interface IndFlows { mf: Map<number, number>; lf: number[]; sig: Map<number, string | null>; catUse: number; linkItem: (string | null)[]; isCat: boolean[]; power: Map<number, string>; byLF: number[]; genInfo: Map<number, IndGenInfo>; genInflow: Map<number, number>; powerSupply: number; powerDemand: number; powerGen: number }
+interface IndFlows { mf: Map<number, number>; lf: number[]; sig: Map<number, string | null>; catUse: number; linkItem: (string | null)[]; isCat: boolean[]; power: Map<number, string>; byLF: number[]; byCap: number[]; genInfo: Map<number, IndGenInfo>; genInflow: Map<number, number>; powerSupply: number; powerDemand: number; powerGen: number }
 
 interface GameState {
   coins: number; ideas: number; packages: number; bugStock: number; rp: number; dust: number; prestiges: number;

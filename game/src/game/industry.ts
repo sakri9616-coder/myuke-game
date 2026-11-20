@@ -347,7 +347,16 @@ function indComputeFlows(st: IndustryState): IndFlows {
   });
   const genInflow = new Map<number, number>();
   st.links.forEach((l, i) => { if(isBy[i]) genInflow.set(l.to, (genInflow.get(l.to) || 0) + byLF[i]); });
-  return { mf: res.mf, lf: res.lf, sig, catUse, linkItem, isCat, power: pow.reasons, byLF, genInfo: pow.genInfo, genInflow, powerSupply: pow.supply, powerDemand: pow.demand, powerGen: pow.genTotal };
+  /* 副産物リンクの運搬容量（個/分）: 区間の性質は送り手の出口に従う（§7.2）。
+     搬送は生産レートではなく容量で決める — 満杯で止まった機械の副産物も
+     運び出せないと、二度と復帰できない死の螺旋になる */
+  const byCap: number[] = st.links.map((l, i) => {
+    if(!isBy[i]) return 0;
+    const a = byId.get(l.from), b = byId.get(l.to);
+    if(!a || !b) return 0;
+    return isCat[i] ? IND_CAT_BASE / (1 + indLinkDist(a, b) / 10) : IND_FLOW_LINK_CAP;
+  });
+  return { mf: res.mf, lf: res.lf, sig, catUse, linkItem, isCat, power: pow.reasons, byLF, byCap, genInfo: pow.genInfo, genInflow, powerSupply: pow.supply, powerDemand: pow.demand, powerGen: pow.genTotal };
 }
 
 /* ---- 電力の計算（LD r7 §1〜§6） ----
@@ -437,9 +446,13 @@ function indPowerCalc(st: IndustryState, mf0: Map<number, number>){
     if(!cut && rest >= need - 1e-9){ rest -= need; allocated += need; }
     else { cut = true; reasons.set(m.id, "shortage"); }
   }
-  /* 発電の使用量: 基礎を超えた分を、実効出力の比で発電機に按分する */
-  const genUsed = Math.min(genTotal, Math.max(0, allocated - IND_POW.base));
-  if(genTotal > 0) genInfo.forEach(gi => { gi.used = genUsed * (gi.eff / genTotal); });
+  /* 発電量そのものは「min(定格, 燃料が支える量)」で決まる（§3 の式）。
+     需要に合わせて絞るのは配分の側であり、発電機は届いた燃料を燃やして
+     電力を供給側に積む。だから burn は used = 実効出力で数える。
+     （需要連動で絞ると、基礎給電で足りている間は発電機が一切燃えず、
+     副産物の行き場が消えてラインが死ぬ。§8.2 の「建てると実効 +16」も
+     この読みでしか成り立たない） */
+  genInfo.forEach(gi => { gi.used = gi.eff; });
   return { reasons, genInfo, supply, demand, genTotal };
 }
 /* 入力バッファの上限: max(20個, 入力レート×3分)（LD r6 §5.1） */
@@ -525,18 +538,30 @@ function industryTick(sec){
     dst.buf[item] = (dst.buf[item] || 0) + amt;
   });
   /* 副産物の搬送: 生産機のバッファ → 発電機の燃料バッファへ。
-     発電機の入力バッファは通常のバッファ規則（max(20, 流入×3分)） */
-  st.links.forEach((l, i) => {
-    const src = byId.get(l.from), dst = byId.get(l.to);
-    if(!src || !dst || (dst.kind !== "gen" && dst.kind !== "genbig")) return;
-    const f = flows.byLF[i] || 0;
-    if(f <= 0 || (src.by || 0) <= 0) return;
-    const cap = Math.max(20, (flows.genInflow.get(dst.id) || 0) * 3);
-    const amt = Math.min(f / 60 * sec, src.by || 0, Math.max(0, cap - (dst.by || 0)));
-    if(amt <= 0) return;
-    src.by = (src.by || 0) - amt;
-    dst.by = (dst.by || 0) + amt;
-  });
+     発電機の入力バッファは通常のバッファ規則（max(20, 流入×3分)）。
+     空きが足りない時は、在庫量に比例して按分する（容量の大きいリンクが
+     空きを独占すると、猫区間の機械だけに副産物が滞留してしまう）。
+     リンク容量は上限として効く */
+  {
+    const stockSum = new Map<number, number>(), spaceOf = new Map<number, number>();
+    st.links.forEach((l, i) => {
+      const src = byId.get(l.from), dst = byId.get(l.to);
+      if(!src || !dst || (dst.kind !== "gen" && dst.kind !== "genbig")) return;
+      if((src.by || 0) <= 0) return;
+      stockSum.set(dst.id, (stockSum.get(dst.id) || 0) + (src.by || 0));
+      if(!spaceOf.has(dst.id)) spaceOf.set(dst.id, Math.max(0, Math.max(20, (flows.genInflow.get(dst.id) || 0) * 3) - (dst.by || 0)));
+    });
+    st.links.forEach((l, i) => {
+      const src = byId.get(l.from), dst = byId.get(l.to);
+      if(!src || !dst || (dst.kind !== "gen" && dst.kind !== "genbig")) return;
+      if((src.by || 0) <= 0) return;
+      const scale = Math.min(1, (spaceOf.get(dst.id) || 0) / Math.max(1e-9, stockSum.get(dst.id) || 0));
+      const amt = Math.min((flows.byCap[i] || 0) / 60 * sec, (src.by || 0) * scale, src.by || 0);
+      if(amt <= 0) return;
+      src.by = (src.by || 0) - amt;
+      dst.by = (dst.by || 0) + amt;
+    });
+  }
   /* 発電機の燃焼: 使った出力ぶんだけ副産物を食う（需要追従で絞る） */
   flows.genInfo.forEach((gi, id) => {
     if(gi.used <= 0) return;
