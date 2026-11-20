@@ -1347,6 +1347,7 @@ function setPanelHTML(el, h){
   else el.innerHTML = h;
   (el as any).__lastHTML = h;
   try{ floorDraw(); }catch(e){}   /* 工場フロアのグリッド描画（配置ビューを開いているときだけ実在する） */
+  try{ indDraw(); }catch(e){}   /* 工業ラインのグリッド描画（工業タブを開いているときだけ実在する） */
   if(focusKey && !(document.activeElement && el.contains(document.activeElement) && document.activeElement !== document.body)){
     const same = Array.prototype.filter.call(el.querySelectorAll("button"), b => (b.getAttribute("onclick") || b.textContent) === focusKey.sig);
     const target = same[Math.min(focusKey.idx, same.length - 1)];

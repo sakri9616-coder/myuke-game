@@ -127,7 +127,7 @@ interface FloorState { machines: FloorMachine[]; links: FloorLink[]; seq: number
 
 interface IndMachine { id: number; kind: string; x: number; y: number; recipe: string | null; item: string | null; buf: Record<string, number>; hold: number }
 interface IndLink { from: number; to: number }
-interface IndustryState { machines: IndMachine[]; links: IndLink[]; seq: number; stock: Record<string, number>; sold: Record<string, number>; earned: number; coinAcc: number; landTier: number }
+interface IndustryState { machines: IndMachine[]; links: IndLink[]; seq: number; stock: Record<string, number>; sold: Record<string, number>; earned: number; coinAcc: number; landTier: number; target?: string }
 interface IndFlows { mf: Map<number, number>; lf: number[]; sig: Map<number, string | null>; catUse: number; linkItem: (string | null)[]; isCat: boolean[] }
 
 interface GameState {

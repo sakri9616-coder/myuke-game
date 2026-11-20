@@ -88,7 +88,7 @@ function industryEnsure(){
 }
 /* 始まりの形 (意図 #9 / LD r6 §5.5): 金属板の直線が最初から置いてあり流れている */
 function indStartingState(){
-  const st: IndustryState = { machines: [], links: [], seq: 1, stock: { metal: 90 }, sold: {}, earned: 0, coinAcc: 0, landTier: 1 };
+  const st: IndustryState = { machines: [], links: [], seq: 1, stock: { metal: 90 }, sold: {}, earned: 0, coinAcc: 0, landTier: 1, target: "stand" };
   const inlet = indNewMachine(st, "inlet", 0, 2); inlet.item = "metal";
   const proc = indNewMachine(st, "process", 3, 2); proc.recipe = "frame";
   const asm = indNewMachine(st, "assemble", 6, 2); asm.recipe = "stand";
@@ -192,6 +192,21 @@ function indComputeFlows(st: IndustryState): IndFlows {
     res = runPass(caps);
     catUse = pool;
   }
+  /* 出口への到達可能性（構造的な詰まりの検出）: 配線が下流で途切れていると
+     フロー計算は全体を 0 に落とすため、溜まりも飢えも観測できない。
+     「入力はあるのに出荷口へ届かない」こと自体を溢れとして扱う */
+  const canShip = new Set<number>();
+  {
+    const rev = new Map<number, number[]>();
+    for(const l of st.links){ if(!rev.has(l.to)) rev.set(l.to, []); rev.get(l.to).push(l.from); }
+    const queue = machines.filter(m => m.kind === "outlet").map(m => m.id);
+    while(queue.length){
+      const id = queue.pop();
+      if(canShip.has(id)) continue;
+      canShip.add(id);
+      for(const up of rev.get(id) || []) queue.push(up);
+    }
+  }
   /* 信号（溢れ/空）: 「空」= 入力が律速で飢えている。「溢れ」= 出力が律速なうえに
      実際に物が溜まっている（hold の滞留か下流バッファの満杯）。
      下流の需要が細いだけで流れが定格未満なのは正常運転であり、信号にしない */
@@ -210,6 +225,7 @@ function indComputeFlows(st: IndustryState): IndFlows {
     }
     if(!m.recipe){ sig.set(m.id, null); continue; }
     if(v >= rate - 1e-9){ sig.set(m.id, null); continue; }
+    if(!canShip.has(m.id) && (inLinks.get(m.id).length > 0 || (m.hold || 0) > 0)){ sig.set(m.id, "over"); continue; }
     let inLimit = Infinity;
     const r = IND_RECIPES[m.recipe];
     for(const item in r.inputs){
@@ -328,8 +344,37 @@ function indSetInletItem(m, matId){
   m.item = matId; return true;
 }
 
-/* ---- 画面（第1区の最小形: 状態の読み取りと仕入れ。第2区で編集画面に育てる） ---- */
+/* ---- 画面（第2区: ライン編集＋仕入れ。UX industry §1〜§6） ----
+   左ペイン = 品目カード/ラインの状態/点検リスト、右 = グリッド＋ドック。
+   編集はライブ反映（適用ボタンなし）。手が触るのは配置と配線だけ。
+   猫の割り当て UI は作らない（意図 #6）。 */
 let indView = "line";   /* "line" | "market" */
+let indSelM = -1;       /* 選択中のマシン id */
+let indSelL = -1;       /* 選択中のリンク index */
+let indPal: string | null = null;   /* パレット選択: マシン kind、または "wire" / "del" */
+let indWireFrom = -1;   /* 配線の始点マシン id */
+let indVerify = false;  /* 検証モード（生産を止めない点検の層） */
+let indHiId = -1, indHiUntil = 0;   /* 点検リスト [見る] のハイライト */
+let indUndoStack: string[] = [];
+let indDrag: any = null;
+const IND_CELL = 60, IND_MS = 2;   /* セル px と マシンの占有 (2×2) */
+
+/* 土地（LD r6 §4.4: 1枚が広がる形。購入と拡張は第3区） */
+const IND_LANDS = [
+  { w: 14, h: 6,  price: 0 },
+  { w: 18, h: 9,  price: 8000 },
+  { w: 24, h: 9,  price: 32000 },
+  { w: 24, h: 12, price: 128000 },
+  { w: 30, h: 12, price: 512000 },
+];
+function indGrid(st: IndustryState){ const L = IND_LANDS[Math.min(st.landTier, IND_LANDS.length) - 1] || IND_LANDS[0]; return { w: L.w, h: L.h }; }
+/* マシンの解放（研究は第3区。ここでは基礎機械のみ配置可、深い機械はシルエット） */
+const IND_KIND_RESEARCH = { board: "board", mount: "mount", fab: "fab", integrate: "integrate" };
+const IND_RESEARCH_NAME = { board: "基板製造", mount: "チップ搭載", fab: "半導体製造", integrate: "統合組立" };
+function indKindUnlocked(kind: string){
+  const r = IND_KIND_RESEARCH[kind];
+  return !r || !!(S.indResearch && S.indResearch[r]);
+}
 function indSetView(v){ indView = v; renderPanel(); }
 function indBuyUI(matId, qty){ if(indBuyMaterial(matId, qty)) renderPanel(); }
 function indHoldText(st, flows, matId){
@@ -339,17 +384,326 @@ function indHoldText(st, flows, matId){
   const min = stock / use;
   return "あと約 " + (min >= 60 ? fmtDec(min / 60, 1) + " 時間" : Math.max(1, Math.round(min)) + " 分") + "ぶん";
 }
+/* 品目（目標製品）の必要工程: レシピ木をたどって機械 kind の集合を返す */
+function indKindsFor(itemId, acc?: Set<string>): Set<string> {
+  acc = acc || new Set<string>();
+  const r = IND_RECIPES[itemId];
+  if(!r) return acc;
+  acc.add(r.machine);
+  for(const k in r.inputs) if(IND_RECIPES[k]) indKindsFor(k, acc);
+  return acc;
+}
+/* 品目として選べる製品: 必要機械がすべて解放済みのもの */
+function indTargetOptions(){
+  return Object.keys(IND_RECIPES).filter(id => {
+    if(IND_RECIPES[id].machine === "process" && ["frame", "kase", "panel"].includes(id)) return false;   /* 純粋な部品は品目にしない */
+    for(const k of indKindsFor(id)) if(!indKindUnlocked(k)) return false;
+    return true;
+  });
+}
+function indSetTarget(id){ const st = industryEnsure(); if(st){ st.target = id; save(); renderPanel(); } }
+function indToggleVerify(){ indVerify = !indVerify; renderPanel(); }
+function indSeeMachine(id){ indHiId = id; indHiUntil = Date.now() + 2400; indDraw(); }
+
+/* ---- 編集操作（すべて undo 可能・即時反映・保存） ---- */
+function indSnapshot(){
+  const st = S.industry; if(!st) return;
+  indUndoStack.push(JSON.stringify({ machines: st.machines, links: st.links }));
+  if(indUndoStack.length > 40) indUndoStack.shift();
+}
+function indUndo(){
+  const st = S.industry; if(!st || !indUndoStack.length) return;
+  const snap = JSON.parse(indUndoStack.pop());
+  st.machines = snap.machines; st.links = snap.links;
+  indSelM = -1; indSelL = -1; indWireFrom = -1;
+  save(); renderPanel();
+}
+function indResetLine(){
+  const st = industryEnsure(); if(!st) return;
+  indSnapshot();
+  const fresh = indStartingState();
+  st.machines = fresh.machines; st.links = fresh.links; st.seq = fresh.seq;
+  indSelM = -1; indSelL = -1; indWireFrom = -1;
+  save(); renderPanel();
+}
+function indOccupied(st: IndustryState, x: number, y: number, ignoreId?: number){
+  return st.machines.some(m => m.id !== ignoreId && x < m.x + IND_MS && m.x < x + IND_MS && y < m.y + IND_MS && m.y < y + IND_MS);
+}
+function indPlace(kind: string, x: number, y: number){
+  const st = industryEnsure(); if(!st) return false;
+  const g = indGrid(st);
+  if(x < 0 || y < 0 || x + IND_MS > g.w || y + IND_MS > g.h || indOccupied(st, x, y)) return false;
+  indSnapshot();
+  const m = indNewMachine(st, kind, x, y);
+  if(kind === "inlet") m.item = "metal";
+  else if(kind !== "outlet"){
+    const first = Object.keys(IND_RECIPES).find(id => IND_RECIPES[id].machine === kind);
+    m.recipe = first || null;
+  }
+  indSelM = m.id; indSelL = -1;
+  save(); renderPanel();
+  return true;
+}
+function indDeleteMachine(id: number){
+  const st = industryEnsure(); if(!st) return;
+  indSnapshot();
+  st.machines = st.machines.filter(m => m.id !== id);
+  st.links = st.links.filter(l => l.from !== id && l.to !== id);
+  if(indSelM === id) indSelM = -1;
+  if(indWireFrom === id) indWireFrom = -1;
+  save(); renderPanel();
+}
+function indDeleteLink(idx: number){
+  const st = industryEnsure(); if(!st) return;
+  indSnapshot();
+  st.links.splice(idx, 1);
+  indSelL = -1;
+  save(); renderPanel();
+}
+/* 配線できるか: 行き先が出す品を受けられること（出荷口は何でも受ける） */
+function indCanLink(st: IndustryState, fromM: IndMachine, toM: IndMachine){
+  if(!fromM || !toM || fromM.id === toM.id) return false;
+  const item = indOutItem(fromM);
+  if(!item) return false;
+  if(st.links.some(l => l.from === fromM.id && l.to === toM.id)) return false;
+  if(toM.kind === "outlet") return true;
+  if(!toM.recipe) return false;
+  return (IND_RECIPES[toM.recipe].inputs[item] || 0) > 0;
+}
+function indAddLink(fromId: number, toId: number){
+  const st = industryEnsure(); if(!st) return false;
+  const a = indMachineById(st, fromId), b = indMachineById(st, toId);
+  if(!indCanLink(st, a, b)) return false;
+  indSnapshot();
+  st.links.push({ from: fromId, to: toId });
+  save(); renderPanel();
+  return true;
+}
+function indPalPick(kind: string){
+  indPal = indPal === kind ? null : kind;
+  indWireFrom = -1;
+  renderPanel();
+}
+function indSelectMachine(id: number){ indSelM = id; indSelL = -1; renderPanel(); }
+function indSetRecipeUI(id: number, recipe: string){
+  const st = industryEnsure(); if(!st) return;
+  const m = indMachineById(st, id); if(!m) return;
+  indSnapshot();
+  if(indSetRecipe(m, recipe)) { save(); renderPanel(); } else indUndoStack.pop();
+}
+function indSetItemUI(id: number, matId: string){
+  const st = industryEnsure(); if(!st) return;
+  const m = indMachineById(st, id); if(!m) return;
+  indSnapshot();
+  if(indSetInletItem(m, matId)) { save(); renderPanel(); } else indUndoStack.pop();
+}
+
+/* ---- キャンバス操作 ---- */
+function indCvPos(ev): { cx: number; cy: number; px: number; py: number } {
+  const cv = ev.target as HTMLCanvasElement;
+  const rect = cv.getBoundingClientRect();
+  const px = (ev.clientX - rect.left) * (cv.width / rect.width);
+  const py = (ev.clientY - rect.top) * (cv.height / rect.height);
+  return { cx: Math.floor(px / IND_CELL), cy: Math.floor(py / IND_CELL), px, py };
+}
+function indMachineAt(st: IndustryState, cx: number, cy: number){
+  return st.machines.find(m => cx >= m.x && cx < m.x + IND_MS && cy >= m.y && cy < m.y + IND_MS) || null;
+}
+function indLinkAt(st: IndustryState, px: number, py: number){
+  const c = (m: IndMachine) => ({ x: (m.x + 1) * IND_CELL, y: (m.y + 1) * IND_CELL });
+  let best = -1, bestD = 14;
+  st.links.forEach((l, i) => {
+    const a = indMachineById(st, l.from), b = indMachineById(st, l.to);
+    if(!a || !b) return;
+    const pa = c(a), pb = c(b);
+    const dx = pb.x - pa.x, dy = pb.y - pa.y, len2 = dx * dx + dy * dy || 1;
+    let t = ((px - pa.x) * dx + (py - pa.y) * dy) / len2;
+    t = Math.max(0, Math.min(1, t));
+    const d = Math.hypot(px - (pa.x + dx * t), py - (pa.y + dy * t));
+    if(d < bestD){ bestD = d; best = i; }
+  });
+  return best;
+}
+function indCvDown(ev){
+  const st = industryEnsure(); if(!st) return;
+  const { cx, cy, px, py } = indCvPos(ev);
+  const m = indMachineAt(st, cx, cy);
+  if(indPal && indPal !== "wire" && indPal !== "del"){ indPlace(indPal, cx, cy); return; }
+  if(indPal === "del"){
+    if(m) indDeleteMachine(m.id);
+    else { const li = indLinkAt(st, px, py); if(li >= 0) indDeleteLink(li); }
+    return;
+  }
+  if(indPal === "wire" || indWireFrom >= 0){
+    if(m){
+      if(indWireFrom < 0){ indWireFrom = m.id; indSelM = m.id; renderPanel(); }
+      else if(m.id === indWireFrom){ indWireFrom = -1; renderPanel(); }
+      else if(indAddLink(indWireFrom, m.id)){ indWireFrom = -1; }
+      else { indWireFrom = m.id; indSelM = m.id; renderPanel(); }
+    } else indWireFrom = -1, renderPanel();
+    return;
+  }
+  if(m){ indDrag = { id: m.id, sx: cx, sy: cy, ox: m.x, oy: m.y, moved: false }; indSelM = m.id; indSelL = -1; renderPanel(); }
+  else { const li = indLinkAt(st, px, py); indSelL = li; indSelM = -1; renderPanel(); }
+}
+function indCvMove(ev){
+  if(!indDrag) return;
+  const st = industryEnsure(); if(!st) return;
+  const { cx, cy } = indCvPos(ev);
+  const m = indMachineById(st, indDrag.id); if(!m) return;
+  const nx = indDrag.ox + (cx - indDrag.sx), ny = indDrag.oy + (cy - indDrag.sy);
+  if(nx === m.x && ny === m.y) return;
+  const g = indGrid(st);
+  if(nx < 0 || ny < 0 || nx + IND_MS > g.w || ny + IND_MS > g.h) return;
+  if(indOccupied(st, nx, ny, m.id)) return;
+  if(!indDrag.moved){ indSnapshot(); indDrag.moved = true; }
+  m.x = nx; m.y = ny;
+  indDraw();
+}
+function indCvUp(){
+  if(indDrag && indDrag.moved) save();
+  if(indDrag) renderPanel();
+  indDrag = null;
+}
+
+/* ---- 描画（流れ区間=実線＋流れる点、猫区間=点線。UX §3.2） ---- */
+let indAnimOn = false;
+function indDraw(){
+  const cv = document.getElementById("indCv") as HTMLCanvasElement | null;
+  if(!cv || typeof cv.getContext !== "function") return;
+  const ctx = cv.getContext("2d");
+  if(!ctx) return;
+  const st = industryEnsure(); if(!st) return;
+  const flows = indComputeFlows(st);
+  const g = indGrid(st);
+  const W = cv.width, H = cv.height;
+  ctx.fillStyle = "#1E1E1E"; ctx.fillRect(0, 0, W, H);
+  if(indVerify){
+    for(const m of st.machines){
+      const r = indMachineRate(m);
+      if(!isFinite(r) || r <= 0) continue;
+      const u = (flows.mf.get(m.id) || 0) / r;
+      ctx.fillStyle = u >= 0.95 ? "rgba(90,164,105,0.16)" : u >= 0.5 ? "rgba(232,185,58,0.14)" : "rgba(217,83,79,0.16)";
+      ctx.fillRect(m.x * IND_CELL, m.y * IND_CELL, IND_MS * IND_CELL, IND_MS * IND_CELL);
+    }
+  }
+  ctx.strokeStyle = "#2B2B2B"; ctx.lineWidth = 1;
+  for(let x = 0; x <= g.w; x++){ ctx.beginPath(); ctx.moveTo(x * IND_CELL + 0.5, 0); ctx.lineTo(x * IND_CELL + 0.5, H); ctx.stroke(); }
+  for(let y = 0; y <= g.h; y++){ ctx.beginPath(); ctx.moveTo(0, y * IND_CELL + 0.5); ctx.lineTo(W, y * IND_CELL + 0.5); ctx.stroke(); }
+  const center = (m: IndMachine) => ({ x: (m.x + 1) * IND_CELL, y: (m.y + 1) * IND_CELL });
+  const now = performance.now() / 1000;
+  st.links.forEach((l, i) => {
+    const a = indMachineById(st, l.from), b = indMachineById(st, l.to);
+    if(!a || !b) return;
+    const pa = center(a), pb = center(b);
+    const cat = flows.isCat[i];
+    const flow = flows.lf[i] || 0;
+    const sel = i === indSelL;
+    ctx.strokeStyle = sel ? "#FFD94D" : cat ? "#969696" : "#007ACC";
+    ctx.lineWidth = sel ? 4 : 3;
+    ctx.setLineDash(cat ? [7, 6] : []);
+    ctx.beginPath(); ctx.moveTo(pa.x, pa.y); ctx.lineTo(pb.x, pb.y); ctx.stroke();
+    ctx.setLineDash([]);
+    /* 流れる点: 実効レートで速度と密度が変わる */
+    if(flow > 0){
+      const dist = Math.hypot(pb.x - pa.x, pb.y - pa.y);
+      const n = Math.max(1, Math.min(5, Math.round(flow / 6)));
+      ctx.fillStyle = cat ? "#D4D4D4" : "#7FC4F0";
+      for(let k = 0; k < n; k++){
+        let t = (now * (0.12 + flow * 0.012) + k / n) % 1;
+        const x = pa.x + (pb.x - pa.x) * t, y = pa.y + (pb.y - pa.y) * t;
+        ctx.beginPath(); ctx.arc(x, y, cat ? 3.4 : 3, 0, Math.PI * 2); ctx.fill();
+      }
+      if(cat){ ctx.font = "11px sans-serif"; ctx.textAlign = "center"; ctx.fillText("🐾", (pa.x + pb.x) / 2, (pa.y + pb.y) / 2 - 8); }
+    }
+    if(indVerify && flow <= 0){
+      ctx.fillStyle = "#969696"; ctx.font = "700 10px sans-serif"; ctx.textAlign = "center";
+      ctx.fillText("無駄", (pa.x + pb.x) / 2, (pa.y + pb.y) / 2 - 6);
+    }
+  });
+  for(const m of st.machines){
+    const def = IND_MACHINES[m.kind];
+    const x = m.x * IND_CELL + 5, y = m.y * IND_CELL + 5, w = IND_MS * IND_CELL - 10, hgt = IND_MS * IND_CELL - 10;
+    const hi = m.id === indSelM || m.id === indWireFrom || (m.id === indHiId && Date.now() < indHiUntil);
+    const wireTarget = indWireFrom >= 0 && indCanLink(st, indMachineById(st, indWireFrom), m);
+    ctx.fillStyle = "#2D2D2D";
+    ctx.strokeStyle = hi || wireTarget ? "#FFD94D" : "#454545";
+    ctx.lineWidth = hi || wireTarget ? 3 : 2;
+    ctx.beginPath(); ctx.roundRect(x, y, w, hgt, 3); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = "#FFF5E6"; ctx.fillRect(x + 4, y + 4, w - 8, 34);
+    ctx.fillStyle = "#1E1E1E"; ctx.font = "700 12px sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText(def.name, x + w / 2, y + 15);
+    ctx.font = "10px sans-serif";
+    ctx.fillText(indItemName(indOutItem(m)) || "—", x + w / 2, y + 28);
+    ctx.fillStyle = "#D4D4D4"; ctx.font = "700 13px sans-serif";
+    ctx.fillText(fmtDec(flows.mf.get(m.id) || 0, 1) + "/分", x + w / 2, y + hgt / 2 + 14);
+    ctx.font = "10px sans-serif"; ctx.fillStyle = "#969696";
+    const exitTxt = def.exit === "cat" ? "出口 🐾 猫が運ぶ" : def.exit === "flow" ? "出口 ➡ 流れる" : "";
+    ctx.fillText(exitTxt, x + w / 2, y + hgt / 2 + 29);
+    if(indVerify && isFinite(def.rate) && def.rate > 0){
+      const u = Math.round((flows.mf.get(m.id) || 0) / def.rate * 100);
+      ctx.fillStyle = "#D4D4D4"; ctx.font = "700 11px sans-serif";
+      ctx.fillText("稼働 " + u + "%" + (u < 20 ? "・無駄" : ""), x + w / 2, y + hgt - 16);
+    }
+    /* 信号ドット: 溢れ=右上（赤）、空=左上（黄） */
+    const sig = flows.sig.get(m.id);
+    if(sig){
+      ctx.fillStyle = sig === "over" ? "#D9534F" : "#E8B93A";
+      ctx.beginPath(); ctx.arc(sig === "over" ? x + w - 10 : x + 10, y + 10, 5, 0, Math.PI * 2); ctx.fill();
+      ctx.font = "700 9px sans-serif"; ctx.fillText(sig === "over" ? "溢れ" : "空", sig === "over" ? x + w - 10 : x + 10, y + 21);
+    }
+    /* バッファゲージ（入力の溜まり具合） */
+    if(m.kind !== "inlet" && m.kind !== "outlet"){
+      const cap = indBufCap(st, m, flows), tot = indBufTotal(m);
+      ctx.fillStyle = "#454545"; ctx.fillRect(x + 6, y + hgt - 8, w - 12, 4);
+      ctx.fillStyle = "#007ACC"; ctx.fillRect(x + 6, y + hgt - 8, (w - 12) * Math.min(1, tot / cap), 4);
+    }
+    if(m.hold >= 0.5){
+      ctx.fillStyle = "#969696"; ctx.font = "10px sans-serif"; ctx.textAlign = "right";
+      ctx.fillText("在庫 " + Math.floor(m.hold), x + w - 6, y + hgt - 13);
+    }
+  }
+  if(!indAnimOn){
+    indAnimOn = true;
+    const loop = () => {
+      if(!document.getElementById("indCv")){ indAnimOn = false; return; }
+      indDraw();
+      requestAnimationFrame(loop);
+    };
+    requestAnimationFrame(loop);
+  }
+}
+
+/* ---- 点検リスト（検証モードの左ペイン、UX §5.2） ---- */
+function indWasteList(st: IndustryState, flows: IndFlows){
+  const rows: { id: number; kind: string; text: string }[] = [];
+  for(const m of st.machines){
+    const sig = flows.sig.get(m.id);
+    const def = IND_MACHINES[m.kind];
+    if(sig === "over") rows.push({ id: m.id, kind: "溢れ", text: def.name + "「溢れ」 — 流れ " + fmtDec(flows.mf.get(m.id) || 0, 1) + "/分 に対し 力 " + def.rate + "/分（出口側で滞留）" });
+    else if(sig === "empty") rows.push({ id: m.id, kind: "空", text: def.name + "「空」 — 流れ " + fmtDec(flows.mf.get(m.id) || 0, 1) + "/分 に対し 力 " + (isFinite(def.rate) ? def.rate : "∞") + "/分（入力が届いていない）" });
+    else if(indVerify && m.recipe && isFinite(def.rate) && def.rate > 0){
+      const u = (flows.mf.get(m.id) || 0) / def.rate;
+      if(u < 0.2) rows.push({ id: m.id, kind: "無駄", text: def.name + "「無駄」 — 稼働率 " + Math.round(u * 100) + "%（流れ " + fmtDec(flows.mf.get(m.id) || 0, 1) + "/分 に対し 力 " + def.rate + "/分）" });
+    }
+  }
+  return rows;
+}
+
+/* ---- パネル本体 ---- */
 function industryPanelHTML(){
   const st = industryEnsure();
   if(!st) return "<h3>🔧 工業</h3><div class='note'>初 EXIT のあとに始まる事業です</div>";
   const flows = indComputeFlows(st);
   let h = "<h3>🔧 工業ライン</h3>";
   h += "<div class='floorbar' style='margin-bottom:6px'>" +
-    "<button class='" + (indView === "line" ? "on" : "") + "' onclick='indSetView(\"line\")'>ライン</button>" +
+    "<button class='" + (indView === "line" ? "on" : "") + "' onclick='indSetView(\"line\")'>ライン編集</button>" +
     "<button class='" + (indView === "market" ? "on" : "") + "' onclick='indSetView(\"market\")'>仕入れ</button></div>";
   if(indView === "market"){
     h += "<div class='note' style='font-size:12px'>🧺 資材マーケット　所持コイン <b>" + fmt(Math.floor(S.coins)) + "</b>🪙</div>";
-    for(const mat of IND_MATS){
+    const used = IND_MATS.filter(mat => (st.stock[mat.id] || 0) > 0 || indMatConsume(st, flows, mat.id) > 0);
+    const unused = IND_MATS.filter(mat => !used.includes(mat));
+    for(const mat of [...used, ...unused]){
       const price = indMatPrice(mat.id), stock = st.stock[mat.id] || 0;
       const cost10 = price * 10, cost100 = price * 100;
       h += "<div class='item buy slim'><div><span class='nm'>" + esc(mat.name) + "</span>" +
@@ -361,26 +715,103 @@ function industryPanelHTML(){
     }
     return h;
   }
-  /* ライン表示（読み取り専用）: 出荷レートと売上の対、マシンと信号、在庫 */
+  /* ライン編集 */
+  const g = indGrid(st);
   const ship = indShipRate(st, flows);
   let earnPer = 0;
   st.links.forEach((l, i) => { const d = indMachineById(st, l.to); if(d && d.kind === "outlet") earnPer += (flows.lf[i] || 0) * indItemPrice(flows.linkItem[i]); });
-  let over = 0, empty = 0;
-  for(const v of flows.sig.values()){ if(v === "over") over++; else if(v === "empty") empty++; }
-  h += "<div class='statgrid'>" +
-    statBlock("出荷レート", fmtDec(ship, 1), "/分") +
-    statBlock("ラインの状態", over ? "詰まり " + over : empty ? "空 " + empty : "順調", "") +
-    "</div>" +
-    "<div class='note' style='font-size:12px'>売上 約 " + fmt(Math.round(earnPer)) + "🪙/分（工業の売上 累計 " + fmt(st.earned) + "🪙）</div>";
-  for(const m of st.machines){
-    const def = IND_MACHINES[m.kind];
-    const what = m.kind === "inlet" ? indItemName(m.item) : m.kind === "outlet" ? "完成品を受けて売る" : indItemName(m.recipe);
-    const sig = flows.sig.get(m.id);
-    h += "<div class='item slim'><div><span class='nm'>" + esc(def.name) + "</span> <span class='ds'>" + esc(what || "—") + "</span>" +
-      (sig ? " <span class='tagchip'>" + (sig === "over" ? "溢れ" : "空") + "</span>" : "") +
-      "</div><div class='ds'>" + fmtDec(flows.mf.get(m.id) || 0, 1) + "/分（力 " + (isFinite(def.rate) ? def.rate : "∞") + "/分）</div></div>";
+  const waste = indWasteList(st, flows);
+  const over = waste.filter(r => r.kind === "溢れ").length, empty = waste.filter(r => r.kind === "空").length;
+  /* 品目カード */
+  const target = st.target && IND_RECIPES[st.target] ? st.target : "stand";
+  const needKinds = indKindsFor(target);
+  const haveKinds = new Set(st.machines.map(m => m.kind));
+  let chips = "";
+  const kindOrder = ["inlet", "process", "board", "fab", "mount", "assemble", "integrate"];
+  for(const k of kindOrder) if(k === "inlet" || needKinds.has(k)) chips += "<span class='indchip" + (haveKinds.has(k) ? "" : " miss") + "'>" + IND_MACHINES[k].name + "</span>";
+  const targetInputs = Object.keys(IND_RECIPES[target].inputs).map(k => indItemName(k)).join("＋");
+  let left = "<div class='indpane'>" +
+    "<div class='indcard'><div class='ds'>品目</div><div class='indbig'>" + esc(IND_RECIPES[target].name) + "</div>" +
+    "<div class='ds'>売価 " + fmt(Math.round(indItemPrice(target))) + "🪙（材料: " + esc(targetInputs) + "）</div>" +
+    "<div style='margin:4px 0'>" + chips + "</div>" +
+    "<select onchange='indSetTarget(this.value)'>" + indTargetOptions().map(id => "<option value='" + id + "'" + (id === target ? " selected" : "") + ">" + esc(IND_RECIPES[id].name) + "</option>").join("") + "</select></div>" +
+    "<div class='indcard'><div class='ds'>ラインの状態</div>" +
+    "<div class='indbig'>" + fmtDec(ship, 1) + "<small>/分</small></div>" +
+    "<div class='ds'>出荷レート（売上 約 " + fmt(Math.round(earnPer)) + "🪙/分・累計 " + fmt(st.earned) + "🪙）</div>" +
+    "<div class='ds'>資材: " + IND_MATS.filter(mat => (st.stock[mat.id] || 0) > 0 || indMatConsume(st, flows, mat.id) > 0).map(mat => esc(mat.name) + " " + fmt(Math.floor(st.stock[mat.id] || 0)) + "（" + indHoldText(st, flows, mat.id) + "）").join(" / ") + "</div>" +
+    (indVerify ? "" : "<button class='buybtn' onclick='indToggleVerify()'>点検: 溢れ " + over + "・空 " + empty + "</button>") +
+    "</div>";
+  if(indVerify){
+    left += "<div class='indcard'><div class='ds'>点検リスト</div>";
+    if(!waste.length) left += "<div>✅ ラインは順調です</div>";
+    for(const r of waste) left += "<div class='indchk'><span class='dot' style='background:" + (r.kind === "溢れ" ? "#D9534F" : r.kind === "空" ? "#E8B93A" : "#969696") + "'></span><span>" + esc(r.text) + "</span><button class='buybtn' onclick='indSeeMachine(" + r.id + ")'>見る</button></div>";
+    left += "</div>";
   }
-  h += "<div class='note' style='font-size:12px;margin-top:6px'>資材在庫: " +
-    IND_MATS.map(mat => esc(mat.name) + " " + fmt(Math.floor(st.stock[mat.id] || 0)) + "（" + indHoldText(st, flows, mat.id) + "）").join("　") + "</div>";
+  left += "</div>";
+  /* パレット */
+  const cats: { name: string; kinds: string[] }[] = [
+    { name: "入口", kinds: ["inlet"] },
+    { name: "加工・組立", kinds: ["process", "assemble"] },
+    { name: "基板・搭載", kinds: ["board", "mount"] },
+    { name: "製造・統合", kinds: ["fab", "integrate"] },
+    { name: "出口", kinds: ["outlet"] },
+  ];
+  let pal = "<div class='indpal'>";
+  for(const c of cats){
+    pal += "<div class='indcat'><div class='ds'>" + c.name + "</div>";
+    for(const kind of c.kinds){
+      const def = IND_MACHINES[kind];
+      const n = st.machines.filter(m => m.kind === kind).length;
+      if(!indKindUnlocked(kind)){
+        pal += "<div class='indmcard lock'><div class='nm'>？？？</div><div class='ds'>" + esc(IND_RESEARCH_NAME[IND_KIND_RESEARCH[kind]] || "") + " で解放</div></div>";
+      } else {
+        pal += "<button class='indmcard" + (indPal === kind ? " on" : "") + "' onclick='indPalPick(\"" + kind + "\")'><div class='nm'>" + esc(def.name) + " " + (def.exit === "cat" ? "🐾" : def.exit === "flow" ? "➡" : "") + "</div>" +
+          "<div class='indrate'>" + (isFinite(def.rate) ? def.rate : "∞") + "<small>/分</small></div><div class='ds'>配置 " + n + " 台</div></button>";
+      }
+    }
+    pal += "</div>";
+  }
+  pal += "<div class='indcat'><div class='ds'>道具</div>" +
+    "<button class='indmcard" + (indPal === "wire" ? " on" : "") + "' onclick='indPalPick(\"wire\")'><div class='nm'>🔗 配線</div><div class='ds'>出口→入口の順に押す</div></button>" +
+    "<button class='indmcard" + (indPal === "del" ? " on" : "") + "' onclick='indPalPick(\"del\")'><div class='nm'>🧹 消す</div><div class='ds'>マシン/配線を消す</div></button></div>";
+  pal += "</div>";
+  /* 詳細行 */
+  let detail = "<div class='inddetail'>";
+  const selM = indMachineById(st, indSelM);
+  if(indWireFrom >= 0){
+    const wm = indMachineById(st, indWireFrom);
+    detail += "🔗 " + (wm ? esc(IND_MACHINES[wm.kind].name) : "") + " の出口から配線中 — つなぎ先のマシンを押してね（黄色く光る相手にだけ引ける）";
+  } else if(selM){
+    const def = IND_MACHINES[selM.kind];
+    detail += "<b>" + esc(def.name) + "</b>　流れ " + fmtDec(flows.mf.get(selM.id) || 0, 1) + "/分（力 " + (isFinite(def.rate) ? def.rate : "∞") + "/分）" +
+      (def.exit ? "　出口: " + (def.exit === "cat" ? "🐾 猫が運ぶ" : "➡ 流れる") : "");
+    if(selM.kind === "inlet"){
+      detail += "<div>扱う資材: " + IND_MATS.map(mat => "<button class='indchipbtn" + (selM.item === mat.id ? " on" : "") + "' onclick='indSetItemUI(" + selM.id + ",\"" + mat.id + "\")'>" + esc(mat.name) + "（在庫 " + fmt(Math.floor(st.stock[mat.id] || 0)) + "）</button>").join("") + "</div>";
+    } else if(selM.recipe || (selM.kind !== "outlet")){
+      const recipes = Object.keys(IND_RECIPES).filter(id => IND_RECIPES[id].machine === selM.kind);
+      if(recipes.length) detail += "<div>作る品: " + recipes.map(id => "<button class='indchipbtn" + (selM.recipe === id ? " on" : "") + "' onclick='indSetRecipeUI(" + selM.id + ",\"" + id + "\")'>" + esc(IND_RECIPES[id].name) + "</button>").join("") + "</div>";
+    }
+    if(selM.kind === "assemble" || selM.kind === "mount" || selM.kind === "fab" || selM.kind === "integrate"){
+      const catLinks = st.links.filter((l, i) => l.from === selM.id && flows.isCat[i]).length;
+      if(catLinks) detail += "<div class='ds'>運搬: 猫が運んでいます（自動）</div>";
+    }
+    detail += "<div><button class='buybtn' onclick='indPalPick(\"wire\");indWireFrom=" + selM.id + ";renderPanel()'>🔗 ここから配線</button> <button class='buybtn' onclick='indDeleteMachine(" + selM.id + ")'>このマシンを消す</button></div>";
+  } else if(indSelL >= 0 && st.links[indSelL]){
+    const l = st.links[indSelL], a = indMachineById(st, l.from), b = indMachineById(st, l.to);
+    if(a && b) detail += "<b>" + esc(IND_MACHINES[a.kind].name) + " → " + esc(IND_MACHINES[b.kind].name) + "</b>　" + esc(indItemName(flows.linkItem[indSelL])) + " " + fmtDec(flows.lf[indSelL] || 0, 1) + "/分（" + (flows.isCat[indSelL] ? "🐾 猫が運ぶ区間" : "➡ 流れる区間") + "）" +
+      "<div><button class='buybtn' onclick='indDeleteLink(" + indSelL + ")'>この配線を外す</button></div>";
+  } else if(indPal && indPal !== "wire" && indPal !== "del"){
+    detail += esc(IND_MACHINES[indPal].name) + " を置く場所を押してね（配置は無料）";
+  } else {
+    detail += "マシンを押すと詳細が出ます。ドラッグで移動、パレットから置く、🔗で配線できます";
+  }
+  detail += "</div>";
+  h += "<div class='indwrap'>" + left + "<div class='indmain'>" +
+    "<div class='floorbar'><span>土地1（" + g.w + "×" + g.h + "）</span>" +
+    "<button class='" + (indVerify ? "on" : "") + "' onclick='indToggleVerify()'>検証モード</button>" +
+    "<button onclick='indUndo()'" + (indUndoStack.length ? "" : " disabled") + ">↩ 元に戻す</button>" +
+    "<button onclick='indResetLine()'>標準に戻す</button></div>" +
+    "<canvas id='indCv' width='" + (g.w * IND_CELL) + "' height='" + (g.h * IND_CELL) + "' style='width:100%;height:auto;display:block' onpointerdown='indCvDown(event)' onpointermove='indCvMove(event)' onpointerup='indCvUp()'></canvas>" +
+    detail + pal + "</div></div>";
   return h;
 }
