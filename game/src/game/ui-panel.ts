@@ -189,6 +189,7 @@ function paintTabs(){
     for(const x of allTabButtons()){
       const id = (x as HTMLElement).dataset && (x as HTMLElement).dataset.tab;
       const locked = tutTabLocked(id);
+      if(id === "industry") (x as HTMLElement).style.display = industryUnlocked() ? "" : "none";   /* 工業タブは初 EXIT 後に出現 (意図 #10) */
       if((x as HTMLElement).dataset.kind === "act") continue;   /* アイコン列は layoutPaintActivity が塗る */
       /* タブ列の "on" はそのグループの表のタブ (グループごとに1枚ずつ) */
       let on = id === currentTab;
@@ -1220,6 +1221,9 @@ function renderPanelInto(el){
   if(currentTab === "interior"){
     h += "<h3>🛋️ インテリア</h3>";
     h += decorCatalogHTML();   /* 家具の購入と出し入れ (2026-11-20 設定から独立タブへ、sakuri 指示) */
+  }
+  if(currentTab === "industry"){
+    h += industryPanelHTML();   /* 工業ライン（モノづくり）: 第1区は状態表示＋仕入れ */
   }
   if(currentTab === "settings"){
     h += "<h3>⚙️ 設定</h3>";

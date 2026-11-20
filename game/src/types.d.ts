@@ -125,6 +125,11 @@ interface FloorMachine { id: number; kind: string; x: number; y: number; crew: n
 interface FloorLink { from: number; to: number; cats: number[] }
 interface FloorState { machines: FloorMachine[]; links: FloorLink[]; seq: number; target?: number | null }
 
+interface IndMachine { id: number; kind: string; x: number; y: number; recipe: string | null; item: string | null; buf: Record<string, number>; hold: number }
+interface IndLink { from: number; to: number }
+interface IndustryState { machines: IndMachine[]; links: IndLink[]; seq: number; stock: Record<string, number>; sold: Record<string, number>; earned: number; coinAcc: number; landTier: number }
+interface IndFlows { mf: Map<number, number>; lf: number[]; sig: Map<number, string | null>; catUse: number; linkItem: (string | null)[]; isCat: boolean[] }
+
 interface GameState {
   coins: number; ideas: number; packages: number; bugStock: number; rp: number; dust: number; prestiges: number;
   runDP: number; concentration: number;
@@ -141,6 +146,8 @@ interface GameState {
   staff: StaffMember[]; staffSeq: number; studioLv: number; maxStudioLv: number; clickUp: Record<string, number>; cheerP: number;
   wip: StageWip;
   floor: FloorState | null;   /* 工場フロアの配置（null/欠落なら標準レイアウトを自動生成） */
+  industry: IndustryState | null;   /* 工業ライン（モノづくり）: 会社単位で EXIT で畳む。null/欠落なら初 EXIT 後に始まりの形を生成 */
+  indResearch: Record<string, number>;   /* 工業の研究（永続: EXIT でリセットしない、LD r6 §3.1） */
   today: DayStats;
   totals: Totals;
   flags: Record<string, any>;
