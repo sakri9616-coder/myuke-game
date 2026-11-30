@@ -20,7 +20,7 @@ function bumpRev(){ snapRev++; }
 let quietBuy: { log: { tm: string; text: string }[] } | null = null;
 
 /* ---------- セーブデータ ---------- */
-const GAME_VERSION = "v2.36.0";   /* 表示ラベルの単一の出所 (v2.36.0: まとめ買いの止まり・価格タグはみ出し・配当バーの修正) */
+const GAME_VERSION = "v2.37.0";   /* 表示ラベルの単一の出所 (v2.37.0: 工業ラインを追加) */
 const SAVE_KEY = "miyuke-save-v1";
 function todayKey(){ const d=new Date(); return d.getFullYear()+"-"+(d.getMonth()+1)+"-"+d.getDate(); }
 function freshState(): GameState {
