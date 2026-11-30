@@ -57,6 +57,33 @@ function fireFlowItem(stage, bundle){
     age: -delay, dur: Math.max(0.5, (stripVW + 24 - stripShipX()) / 115), arc: 0 });
   return true;
 }
+/* 工業ラインの運搬（意図 #11・設計 §5.6）: ラインが回っていて猫リンクに
+   流れがある間、ときどき荷物を持つ猫が帯を横切る。頻度は猫リンクの
+   流れに比例。帯に数字は出さない——状態は流れの様子そのもので読む */
+let nextIndDispatchAt = 0;
+function tryDispatchIndustryCarrier(){
+  if(stripNow < nextIndDispatchAt) return;
+  if(!industryUnlocked() || !S.industry){ nextIndDispatchAt = stripNow + 4000; return; }
+  const st = S.industry;
+  const flows = indComputeFlows(st);
+  let catFlow = 0;
+  st.links.forEach((_l, i) => { if(flows.isCat[i]) catFlow += flows.lf[i] || 0; });
+  if(catFlow <= 0 || indLineState() !== "running"){ nextIndDispatchAt = stripNow + 4000; return; }
+  nextIndDispatchAt = stripNow + Math.max(2500, Math.min(20000, 60000 / catFlow));
+  for(const id in stripWalkers) if(stripWalkers[id].carrying && stripWalkers[id].carryKind === "industry") return;
+  let rolePick = null, nearPick = null, nearD = Infinity;
+  for(const s of S.staff){
+    const wk = stripWalkers[s.id];
+    if(!wk || wk.carrying) continue;
+    if(wk.chatUntil && stripNow < wk.chatUntil) continue;
+    if(s.role === "carry" && !rolePick) rolePick = wk;
+    const d = Math.abs(wk.x - stripShipX());
+    if(d < nearD){ nearD = d; nearPick = wk; }
+  }
+  const pick = rolePick || nearPick;
+  if(!pick) return;
+  pick.carrying = true; pick.carryKind = "industry"; pick.sitting = false; pick.parcelFxAt = Date.now();
+}
 /* 日常の出荷運搬: D に箱がある前提で、運搬役優先・最寄り次点、同時最大2、
    ディスパッチ間隔 1.5 秒。リリース運搬 (carryKind "release") とは区別する */
 function tryDispatchShipCarrier(){
@@ -163,6 +190,7 @@ function stripUpdate(dt){
     miyukeStrip.moving = false;
   }
   /* スタッフのウォーカー同期と移動 */
+  tryDispatchIndustryCarrier();
   const seen = {};
   for(const st of S.staff){
     seen[st.id] = true;
@@ -198,8 +226,8 @@ function stripUpdate(dt){
       if(wk.x > stripVW + 24){
         const kind = wk.carryKind || "release";
         wk.carrying = false; wk.carryKind = null; wk.x = stripVW - 30; wk.dir = -1;
-        if(kind === "ship"){
-          /* 日常の出荷: コインは出さない (正直さ)。極小の ✦ だけ */
+        if(kind === "ship" || kind === "industry"){
+          /* 日常の出荷・工業の運搬: コインは出さない (正直さ)。極小の ✦ だけ */
           addStripSpark(stripVW - 14, STRIP_GROUND - 22);
         } else {
           addStripFloater(stripVW - 26, STRIP_GROUND - 36, "+🪙", "#d9a41a");

@@ -401,6 +401,7 @@ function resetCompanyRun(){
   lastCatalogAtSec = -1;   /* 再設計 B4: 間隔係数の起点も会社と一緒にリセット（次の会社は最初の1本から） */
   S.subs = [];   /* Phase D: グループEXIT — 子会社も売却対象（価値は gain に上乗せ済み） */
   S.floor = null;   /* 工業拡張（LD r5 §0）: 土地は会社単位 — EXIT で畳み、次会社は標準レイアウトから（floorEnsure が再生成） */
+  S.industry = null;   /* 工業ライン（LD r6 §4.4）: ラインと在庫は会社単位 — EXIT で畳み、次会社は始まりの形から。工業の研究 (S.indResearch) は永続なので触らない */
   /* v2: スタッフ・スタジオ・ラインもリセット（ジャンル特化の希望だけ残す） */
   S.staff = [];
   S.studioLv = startRank();   /* 応援強化と応援P はみゅけ自身の腕前なので売却では残す（持株化で畳む）。段階6: EXIT の節目で開始社格が上がる */

@@ -189,6 +189,7 @@ function paintTabs(){
     for(const x of allTabButtons()){
       const id = (x as HTMLElement).dataset && (x as HTMLElement).dataset.tab;
       const locked = tutTabLocked(id);
+      if(id === "industry") (x as HTMLElement).style.display = industryUnlocked() ? "" : "none";   /* 工業タブは初 EXIT 後に出現 (意図 #10) */
       if((x as HTMLElement).dataset.kind === "act") continue;   /* アイコン列は layoutPaintActivity が塗る */
       /* タブ列の "on" はそのグループの表のタブ (グループごとに1枚ずつ) */
       let on = id === currentTab;
@@ -202,6 +203,17 @@ function paintTabs(){
         x.appendChild(lk);
       }
       if(lk) lk.style.display = locked ? "" : "none";
+      /* 工業タブの 🆕 (解放セレモニー、初回表示まで) */
+      if(id === "industry"){
+        let nw = null;
+        for(const c of x.children) if(c.className === "tab-newic") nw = c;
+        const showNew = industryUnlocked() && !(S.indHints && S.indHints.seenTab);
+        if(showNew && !nw){
+          nw = document.createElement("span"); nw.className = "tab-newic"; nw.textContent = "🆕";
+          x.appendChild(nw);
+        }
+        if(nw) nw.style.display = showNew ? "" : "none";
+      }
     }
     if(layoutLive) layoutPaintActivity();
   }catch(e){}
@@ -397,6 +409,15 @@ function howtoHTML(){
     howtoNote("売却のとき、残っている研究P がこの会社で出した作品のジャンルへ本数の割合で入ります。知見 Lv ごとにそのジャンルの値段 +10%。"));
   h += foldSec("howto-subs", false, "🏢 子会社", "",
     howtoNote("本社と子会社は並列で稼ぎます。時代の需要ジャンルの子会社は売上の基礎レートが ×1.5 になります（時代の間は変わりません）。"));
+  h += foldSec("howto-industry", false, "🔧 工業ライン（2社目から）", "",
+    howtoNote("<b>1. 工業ラインってなに</b>: 会社を売却（EXIT）したあとに始まる、素材からモノを作る事業です。資材を買って、機械で加工・組立して、出荷口に届くとコインで売れます。会社の売却額（星屑）には入らない、コインだけの収入源です。") +
+    howtoNote("<b>2. 置く・つなぐ・作る品を変える</b>: パレットから機械を置き、配線モードで機械と機械をつなぎます。機械をクリックすると詳細が出て、作る品を変えられます。ドラッグで移動、編集はその場で流れに反映されます。") +
+    howtoNote("<b>3. 流れと猫</b>: 機械の出口には2種類あります。➡ の機械からはベルトで勝手に流れ、🐾 の機械からは猫が運びます（猫の割り当ては自動です）。運ぶ速さは距離で決まります。") +
+    howtoNote("<b>4. 溢れと空</b>: 機械の上の赤い点は「溢れ」＝下流が詰まって受け取れない合図。黄色い点は「空」＝材料が来ていない合図です。点検モードにすると、各機械の働き具合と無駄も見えます。") +
+    howtoNote("<b>5. 仕入れ</b>: 資材は「仕入れ」面で買います。在庫が尽きるとラインは止まります。各資材の「持ち時間」を見て、切れる前に買い足しましょう。") +
+    howtoNote("<b>6. 研究と土地</b>: 工業の研究は会社を売っても残ります。深い製品や複合機は研究で解放します。土地は会社ごとに買って広げるもので、広いほどたくさん置けます。") +
+    howtoNote("<b>7. 圧縮</b>: 複合機は2つの工程を1台にまとめた機械です。少しだけ遅くなる代わりに、場所と配線が空きます。空いた場所に次の複雑なラインを積むのが、工業の発展のしかたです。") +
+    howtoNote("<b>8. 電力と副産物</b>: 機械は電気で動きます。最初は受電盤の基礎給電だけで小さなラインが回ります。生産すると「副産物」が出るので、発電機を置いて生産機械から配線を引くと、副産物が燃料になって発電が始まります。電気は受電盤・電柱の範囲内にだけ届き、足りない時は発電元から遠い機械から止まります。工場を広げることは、発電を広げることです。"));
   h += foldSec("howto-dust", false, "⭐ 星屑・特典・レガシー技術", "",
     howtoNote("星屑特典は永続特典（売却しても消えません）。生産倍率は通算の星屑で決まるので、使っても下がりません。") +
     howtoNote("レガシー技術を全部そろえると、星団の無限の使い道「恒久研究（星屑増幅）」が開きます。"));
@@ -1179,6 +1200,7 @@ function renderPanelInto(el){
       h += "<h3 style='margin-top:12px'>📚 ジャンル知見（会社を売っても残る）</h3>" +
         (rows ? "<div class='buygrid'>" + rows + "</div>" : "<div class='note' style='font-size:12px'>まだ知見はありません。作品を出して研究P を残したまま売却すると貯まります</div>");
     }
+    h += indResearchHTML();   /* 工業の研究（永続）: 初 EXIT 後に出現 */
     if(resDone) h += foldSec("resdone", false, "✅ 完了した研究", resDoneN+" 件", "<div class='feats'>"+resDone+"</div>");
   }
   if(currentTab === "stats"){
@@ -1220,6 +1242,9 @@ function renderPanelInto(el){
   if(currentTab === "interior"){
     h += "<h3>🛋️ インテリア</h3>";
     h += decorCatalogHTML();   /* 家具の購入と出し入れ (2026-11-20 設定から独立タブへ、sakuri 指示) */
+  }
+  if(currentTab === "industry"){
+    h += industryPanelHTML();   /* 工業ライン（モノづくり）: 第1区は状態表示＋仕入れ */
   }
   if(currentTab === "settings"){
     h += "<h3>⚙️ 設定</h3>";
@@ -1343,6 +1368,7 @@ function setPanelHTML(el, h){
   else el.innerHTML = h;
   (el as any).__lastHTML = h;
   try{ floorDraw(); }catch(e){}   /* 工場フロアのグリッド描画（配置ビューを開いているときだけ実在する） */
+  try{ indDraw(); }catch(e){}   /* 工業ラインのグリッド描画（工業タブを開いているときだけ実在する） */
   if(focusKey && !(document.activeElement && el.contains(document.activeElement) && document.activeElement !== document.body)){
     const same = Array.prototype.filter.call(el.querySelectorAll("button"), b => (b.getAttribute("onclick") || b.textContent) === focusKey.sig);
     const target = same[Math.min(focusKey.idx, same.length - 1)];
