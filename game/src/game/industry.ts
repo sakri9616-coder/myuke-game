@@ -40,6 +40,26 @@ const IND_MACHINES = {
   genbig:   { name: "大型発電機", rate: 0,      exit: null   },
   pole:     { name: "電柱",     rate: 0,        exit: null   },
 };
+/* ---- 仮画像（2026-11-30 sakuri 指示: ドット絵待ちをやめ、簡易画像で先行実装する）。
+   種別カラー＋グリフで機械を見分ける。本物の作画に差し替えるときは indDraw の
+   IND_PH 描画部をスプライト描画に置き換える（この表が差し替え口） ---- */
+const IND_PH: Record<string, { glyph: string; col: string }> = {
+  inlet:    { glyph: "入",   col: "#4EC9B0" },
+  process:  { glyph: "加",   col: "#569CD6" },
+  assemble: { glyph: "組",   col: "#C586C0" },
+  board:    { glyph: "基",   col: "#6A9955" },
+  mount:    { glyph: "搭",   col: "#DCDCAA" },
+  fab:      { glyph: "製",   col: "#CE9178" },
+  integrate:{ glyph: "統",   col: "#D16969" },
+  pg:       { glyph: "加組", col: "#7FB3E0" },
+  bm:       { glyph: "基搭", col: "#9CC184" },
+  sc:       { glyph: "半統", col: "#E0A98F" },
+  outlet:   { glyph: "出",   col: "#FFD94D" },
+  panel:    { glyph: "盤",   col: "#007ACC" },
+  gen:      { glyph: "発",   col: "#E8B93A" },
+  genbig:   { glyph: "大発", col: "#E8873A" },
+  pole:     { glyph: "⚡",   col: "#E8B93A" },
+};
 /* ---- 電力と副産物の定数（LD r7 §2〜§7） ---- */
 const IND_POW = { base: 12, radius: 4, link: 7, genOut: 24, genBigOut: 60, byCap: 300 };
 const IND_POWER_CONSUME: Record<string, number> = { process: 6, board: 5, assemble: 4, mount: 4, fab: 6, integrate: 4, pg: 8, bm: 7, sc: 8 };
@@ -1069,6 +1089,13 @@ function indDraw(){
     ctx.strokeStyle = hi || wireTarget ? "#FFD94D" : "#454545";
     ctx.lineWidth = hi || wireTarget ? 3 : 2;
     ctx.beginPath(); ctx.roundRect(x, y, w, hgt, 3); ctx.fill(); ctx.stroke();
+    /* 仮画像の地: 種別カラーを淡く敷く */
+    const ph = IND_PH[m.kind];
+    if(ph){
+      ctx.fillStyle = ph.col; ctx.globalAlpha = 0.14;
+      ctx.beginPath(); ctx.roundRect(x + 2, y + 2, w - 4, hgt - 4, 2); ctx.fill();
+      ctx.globalAlpha = 1;
+    }
     ctx.textAlign = "center"; ctx.textBaseline = "middle";
     if(m.kind === "pole"){
       /* 電柱は 1×1 の小型描画。未接続は枠を点線にする */
@@ -1088,16 +1115,25 @@ function indDraw(){
       : (m.kind === "gen" || m.kind === "genbig") ? "燃料 " + Math.floor(m.by || 0) + " 個"
       : indItemName(indOutItem(m)) || "—";
     ctx.fillText(subTxt, x + w / 2, y + 28);
+    /* 仮画像のグリフ: 稼働中は明滅、停止中は淡く */
+    if(ph){
+      const active = (flows.mf.get(m.id) || 0) > 0 || (gi && gi.used > 0) || m.kind === "panel";
+      ctx.fillStyle = ph.col;
+      ctx.globalAlpha = active ? 0.82 + 0.18 * Math.sin(now * 4 + m.id * 1.7) : 0.5;
+      ctx.font = "700 " + (ph.glyph.length > 1 ? 20 : 28) + "px sans-serif";
+      ctx.fillText(ph.glyph, x + w / 2, y + 57);
+      ctx.globalAlpha = 1;
+    }
     ctx.fillStyle = "#D4D4D4"; ctx.font = "700 13px sans-serif";
     const mainTxt = m.kind === "panel" ? "供給 " + fmtDec(flows.powerSupply, 0)
       : (m.kind === "gen" || m.kind === "genbig") ? "出力 " + fmtDec(gi ? gi.eff : 0, 0) + "/" + indGenOut(m.kind)
       : fmtDec(flows.mf.get(m.id) || 0, 1) + "/分";
-    ctx.fillText(mainTxt, x + w / 2, y + hgt / 2 + 14);
+    ctx.fillText(mainTxt, x + w / 2, y + 81);
     ctx.font = "10px sans-serif"; ctx.fillStyle = "#969696";
     const exitTxt = m.kind === "panel" ? "固定施設・給電 半径" + IND_POW.radius
       : (m.kind === "gen" || m.kind === "genbig") ? (gi && !gi.connected ? "⚠ 未接続" : gi && gi.used > 0 ? "発電中" : "待機中")
       : def.exit === "cat" ? "出口 🐾 猫が運ぶ" : def.exit === "flow" ? "出口 ➡ 流れる" : "";
-    ctx.fillText(exitTxt, x + w / 2, y + hgt / 2 + 29);
+    if(!indVerify) ctx.fillText(exitTxt, x + w / 2, y + 95);
     /* 電力の停止マーカー（範囲外・電力不足は ⚡、副産物は「副」） */
     const preason = flows.power.get(m.id);
     if(preason){
