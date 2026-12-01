@@ -202,6 +202,7 @@ interface Window {
   __miyukeSendSnapshot?: () => void;
   __miyukeBuyMany?: (verb: string, args: unknown[], n: number) => number;
   __viewerSaveTrap?: { hits: number };
+  __indUndoDepth?: number;
   webkitAudioContext?: typeof AudioContext;
 }
 

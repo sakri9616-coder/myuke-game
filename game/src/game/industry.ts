@@ -868,6 +868,24 @@ function indAddLink(fromId: number, toId: number){
   save(); renderPanel();
   return true;
 }
+/* ドラッグ移動の確定 (owner で実行される verb)。viewer はドラッグ中だけレプリカを
+   動かして見せ、pointerup でこの関数へ最終位置を渡す */
+function indMoveMachine(id: number, x: number, y: number){
+  const st = industryEnsure(); if(!st) return false;
+  const m = indMachineById(st, id); if(!m) return false;
+  if(m.kind === "panel") return false;   /* 受電盤は固定施設 */
+  const g = indGrid(st);
+  const size = indSizeOf(m.kind);
+  if(x < 0 || y < 0 || x + size > g.w || y + size > g.h) return false;
+  if(indOccupied(st, x, y, size, m.id)) return false;
+  if(m.x === x && m.y === y) return true;
+  indSnapshot();
+  m.x = x; m.y = y;
+  save(); renderPanel();
+  return true;
+}
+/* undo ボタンの活性判定: viewer では owner のスタック深さ (スナップショット経由) を見る */
+function indUndoDepth(){ return IS_VIEWER ? (window.__indUndoDepth || 0) : indUndoStack.length; }
 function indPalPick(kind: string){
   indPal = indPal === kind ? null : kind;
   indWireFrom = -1;
@@ -1007,7 +1025,13 @@ function indCvMove(ev){
   indDraw();
 }
 function indCvUp(){
-  if(indDrag && indDrag.moved) save();
+  if(indDrag && indDrag.moved){
+    if(IS_VIEWER){
+      /* viewer のレプリカ移動は見せかけ。確定は帯の indMoveMachine へ最終位置を送る */
+      const st = S.industry, m = st ? indMachineById(st, indDrag.id) : null;
+      if(m) indMoveMachine(indDrag.id, m.x, m.y);
+    } else save();
+  }
   if(indDrag) renderPanel();
   indDrag = null;
 }
@@ -1436,7 +1460,7 @@ function industryPanelHTML(){
         (rankOk ? "" : "<span class='ds'>社格 Lv" + next.rank + " が必要</span>");
     })() +
     "<button class='" + (indVerify ? "on" : "") + "' onclick='indToggleVerify()'>検証モード</button>" +
-    "<button onclick='indUndo()'" + (indUndoStack.length ? "" : " disabled") + ">↩ 元に戻す</button>" +
+    "<button onclick='indUndo()'" + (indUndoDepth() ? "" : " disabled") + ">↩ 元に戻す</button>" +
     "<button onclick='indResetLine()'>標準に戻す</button></div>" +
     "<canvas id='indCv' width='" + (g.w * IND_CELL) + "' height='" + (g.h * IND_CELL) + "' style='width:100%;height:auto;display:block' onpointerdown='indCvDown(event)' onpointermove='indCvMove(event)' onpointerup='indCvUp()'></canvas>" +
     detail + pal + "</div></div>";

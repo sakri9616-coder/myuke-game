@@ -40,6 +40,12 @@ const VERBS = {
   updCheckManual: updCheckManual, updDownload: updDownload,
   updRelaunch: updRelaunch, updDismiss: updDismiss,
   buyMany: buyMany, playSkit: playSkit,
+  /* 工業ラインの状態変更はすべて帯 (owner) で実行する。登録漏れがあると viewer の
+     レプリカ上で実行されて次のスナップショットで巻き戻る (v2.37.0 の実機バグ) */
+  indBuyLand: indBuyLand, indBuyResearch: indBuyResearch, indBuyUI: indBuyUI, indSetTarget: indSetTarget,
+  indSetItemUI: indSetItemUI, indSetRecipeUI: indSetRecipeUI, indReplace: indReplace,
+  indDeleteMachine: indDeleteMachine, indDeleteLink: indDeleteLink, indAddLink: indAddLink, indPlace: indPlace,
+  indMoveMachine: indMoveMachine, indUndo: indUndo, indResetLine: indResetLine, indDismissHint: indDismissHint,
   exportSave: exportSaveText, importSaveText: importSaveText, resetSave: doResetSave
 };
 
@@ -119,7 +125,8 @@ function buildSnapshot(){
       osInput: { wanted: osInputWanted, last: osInputLast },
       rates: { coinsPerMin: incomeRatePerMin("coins"), rpPerMin: incomeRatePerMin("rp") },
       returnInfo: returnInfo,
-      menuAwake: menuAwake
+      menuAwake: menuAwake,
+      indUndo: indUndoStack.length
     }
   };
 }
@@ -339,6 +346,7 @@ function applySnapshot(snap){
     }
   }
   if(L.combo) comboN = L.combo.n || 0;
+  window.__indUndoDepth = L.indUndo || 0;   /* 工業の undo 残数 (owner のスタック深さ) */
   if(typeof L.snackReadyIn === "number") snackReadyAt = Date.now() + L.snackReadyIn;
   if(L.upd){
     upd.status = L.upd.status || "idle"; upd.version = L.upd.version || null;
