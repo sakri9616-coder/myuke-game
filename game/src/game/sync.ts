@@ -45,7 +45,7 @@ const VERBS = {
   indBuyLand: indBuyLand, indBuyResearch: indBuyResearch, indBuyUI: indBuyUI, indSetTarget: indSetTarget,
   indSetItemUI: indSetItemUI, indSetRecipeUI: indSetRecipeUI, indReplace: indReplace,
   indDeleteMachine: indDeleteMachine, indDeleteLink: indDeleteLink, indAddLink: indAddLink, indPlace: indPlace,
-  indMoveMachine: indMoveMachine, indUndo: indUndo, indResetLine: indResetLine, indDismissHint: indDismissHint,
+  indMoveMachines: indMoveMachines, indDeleteMachines: indDeleteMachines, indUndo: indUndo, indResetLine: indResetLine, indDismissHint: indDismissHint,
   exportSave: exportSaveText, importSaveText: importSaveText, resetSave: doResetSave
 };
 

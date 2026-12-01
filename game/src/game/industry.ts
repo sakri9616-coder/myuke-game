@@ -674,7 +674,11 @@ let indWireFrom = -1;   /* 配線の始点マシン id */
 let indVerify = false;  /* 検証モード（生産を止めない点検の層） */
 let indHiId = -1, indHiUntil = 0;   /* 点検リスト [見る] のハイライト */
 let indUndoStack: string[] = [];
-let indDrag: any = null;
+let indDrag: any = null;   /* { ids, sx, sy, origins: [{id,x,y}], dx, dy, active } */
+let indHover: { cx: number; cy: number; px: number; py: number } | null = null;   /* カーソル位置（プレビュー描画用） */
+let indSelSet: number[] = [];        /* 範囲選択中のマシン id 群 */
+let indRectStart: { px: number; py: number } | null = null;   /* 範囲選択の開始点 (canvas px) */
+let indSelRect: { x0: number; y0: number; x1: number; y1: number } | null = null;  /* 範囲選択の矩形 (canvas px) */
 const IND_CELL = 60, IND_MS = 2;   /* セル px と マシンの占有 (2×2) */
 
 /* 土地（LD r6 §4.4: 1枚が広がる形。購入と拡張は第3区） */
@@ -796,7 +800,7 @@ function indUndo(){
   const st = S.industry; if(!st || !indUndoStack.length) return;
   const snap = JSON.parse(indUndoStack.pop());
   st.machines = snap.machines; st.links = snap.links;
-  indSelM = -1; indSelL = -1; indWireFrom = -1;
+  indSelM = -1; indSelL = -1; indWireFrom = -1; indSelSet = [];
   save(); renderPanel();
 }
 function indResetLine(){
@@ -804,7 +808,7 @@ function indResetLine(){
   indSnapshot();
   const fresh = indStartingState();
   st.machines = fresh.machines; st.links = fresh.links; st.seq = fresh.seq;
-  indSelM = -1; indSelL = -1; indWireFrom = -1;
+  indSelM = -1; indSelL = -1; indWireFrom = -1; indSelSet = [];
   save(); renderPanel();
 }
 function indOccupied(st: IndustryState, x: number, y: number, size: number, ignoreId?: number){
@@ -868,20 +872,40 @@ function indAddLink(fromId: number, toId: number){
   save(); renderPanel();
   return true;
 }
-/* ドラッグ移動の確定 (owner で実行される verb)。viewer はドラッグ中だけレプリカを
-   動かして見せ、pointerup でこの関数へ最終位置を渡す */
-function indMoveMachine(id: number, x: number, y: number){
+/* グループ移動 (owner で実行される verb)。全台ぶん検証してから一括で動かす (undo は1回ぶん) */
+function indMoveMachines(ids: number[], dx: number, dy: number){
   const st = industryEnsure(); if(!st) return false;
-  const m = indMachineById(st, id); if(!m) return false;
-  if(m.kind === "panel") return false;   /* 受電盤は固定施設 */
-  const g = indGrid(st);
-  const size = indSizeOf(m.kind);
-  if(x < 0 || y < 0 || x + size > g.w || y + size > g.h) return false;
-  if(indOccupied(st, x, y, size, m.id)) return false;
-  if(m.x === x && m.y === y) return true;
+  if(!ids.length || (!dx && !dy)) return false;
+  const origins = ids.map(id => { const m = indMachineById(st, id); return m ? { id, x: m.x, y: m.y } : null; });
+  if(origins.some(o => !o)) return false;
+  if(!indTargetsValid(st, origins as { id: number; x: number; y: number }[], dx, dy)) return false;
   indSnapshot();
-  m.x = x; m.y = y;
+  for(const id of ids){ const m = indMachineById(st, id); if(m){ m.x += dx; m.y += dy; } }
   save(); renderPanel();
+  return true;
+}
+/* グループ削除 (owner verb)。受電盤だけは固定施設として残す */
+function indDeleteMachines(ids: number[]){
+  const st = industryEnsure(); if(!st) return;
+  const del = new Set(ids.filter(id => { const m = indMachineById(st, id); return m && m.kind !== "panel"; }));
+  if(!del.size) return;
+  indSnapshot();
+  st.machines = st.machines.filter(m => !del.has(m.id));
+  st.links = st.links.filter(l => !del.has(l.from) && !del.has(l.to));
+  if(del.has(indSelM)) indSelM = -1;
+  if(del.has(indWireFrom)) indWireFrom = -1;
+  save(); renderPanel();
+}
+/* 移動先の検証 (viewer のプレビュー色と owner の確定で同じ式を使う) */
+function indTargetsValid(st: IndustryState, origins: { id: number; x: number; y: number }[], dx: number, dy: number){
+  const g = indGrid(st);
+  const moving = new Set(origins.map(o => o.id));
+  for(const o of origins){
+    const m = indMachineById(st, o.id); if(!m || m.kind === "panel") return false;
+    const nx = o.x + dx, ny = o.y + dy, size = indSizeOf(m.kind);
+    if(nx < 0 || ny < 0 || nx + size > g.w || ny + size > g.h) return false;
+    if(st.machines.some(o2 => !moving.has(o2.id) && nx < o2.x + indSizeOf(o2.kind) && o2.x < nx + size && ny < o2.y + indSizeOf(o2.kind) && o2.y < ny + size)) return false;
+  }
   return true;
 }
 /* undo ボタンの活性判定: viewer では owner のスタック深さ (スナップショット経由) を見る */
@@ -986,9 +1010,19 @@ function indLinkAt(st: IndustryState, px: number, py: number){
   });
   return best;
 }
+/* ポインタ捕捉: renderPanel で作り直された最新の canvas に付け直すことで、
+   ドラッグ中にポインタがキャンバスの外へ出ても move/up が届き続ける */
+function indCvCapture(ev){
+  try{
+    const cv = document.getElementById("indCv") as HTMLCanvasElement | null;
+    if(cv && ev.pointerId !== undefined) cv.setPointerCapture(ev.pointerId);
+  }catch(e){}
+}
 function indCvDown(ev){
   const st = industryEnsure(); if(!st) return;
-  const { cx, cy, px, py } = indCvPos(ev);
+  const pos = indCvPos(ev);
+  indHover = pos;
+  const { cx, cy, px, py } = pos;
   const m = indMachineAt(st, cx, cy);
   if(indPal && indPal !== "wire" && indPal !== "del"){ indPlace(indPal, cx, cy); return; }
   if(indPal === "del"){
@@ -1005,37 +1039,111 @@ function indCvDown(ev){
     } else indWireFrom = -1, renderPanel();
     return;
   }
-  if(m && m.kind === "panel"){ indSelM = m.id; indSelL = -1; renderPanel(); return; }   /* 受電盤は固定: 選択だけ */
-  if(m){ indDrag = { id: m.id, sx: cx, sy: cy, ox: m.x, oy: m.y, moved: false }; indSelM = m.id; indSelL = -1; renderPanel(); }
-  else { const li = indLinkAt(st, px, py); indSelL = li; indSelM = -1; renderPanel(); }
+  if(m && m.kind === "panel"){ indSelM = m.id; indSelL = -1; indSelSet = []; renderPanel(); indCvCapture(ev); return; }   /* 受電盤は固定: 選択だけ */
+  if(m){
+    /* 範囲選択の一部を掴んだらグループごと、そうでなければ単体をドラッグ */
+    let ids = indSelSet.filter(id => indMachineById(st, id));
+    if(!(ids.length > 1 && ids.includes(m.id))) ids = [m.id];
+    indSelSet = ids;
+    indSelM = m.id; indSelL = -1;
+    indDrag = { ids, sx: cx, sy: cy, origins: ids.map(id => { const mm = indMachineById(st, id); return { id, x: mm.x, y: mm.y }; }), dx: 0, dy: 0, active: false };
+    renderPanel();
+    indCvCapture(ev);
+    return;
+  }
+  /* 空き地: クリックなら配線選択/選択解除、ドラッグなら範囲選択 (確定は up) */
+  indRectStart = { px, py };
+  indSelRect = null;
+  indCvCapture(ev);
 }
 function indCvMove(ev){
-  if(!indDrag) return;
+  if(!document.getElementById("indCv")) return;
+  const pos = indCvPos(ev);
+  indHover = pos;
   const st = industryEnsure(); if(!st) return;
-  const { cx, cy } = indCvPos(ev);
-  const m = indMachineById(st, indDrag.id); if(!m) return;
-  const nx = indDrag.ox + (cx - indDrag.sx), ny = indDrag.oy + (cy - indDrag.sy);
-  if(nx === m.x && ny === m.y) return;
-  const g = indGrid(st);
-  const size = indSizeOf(m.kind);
-  if(nx < 0 || ny < 0 || nx + size > g.w || ny + size > g.h) return;
-  if(indOccupied(st, nx, ny, size, m.id)) return;
-  if(!indDrag.moved){ indSnapshot(); indDrag.moved = true; }
-  m.x = nx; m.y = ny;
-  indDraw();
+  if(indDrag){
+    const dx = pos.cx - indDrag.sx, dy = pos.cy - indDrag.sy;
+    if(dx !== indDrag.dx || dy !== indDrag.dy){ indDrag.dx = dx; indDrag.dy = dy; if(dx || dy) indDrag.active = true; }
+    return;
+  }
+  if(indRectStart){
+    if(!indSelRect && Math.hypot(pos.px - indRectStart.px, pos.py - indRectStart.py) < 6) return;
+    indSelRect = { x0: Math.min(indRectStart.px, pos.px), y0: Math.min(indRectStart.py, pos.py), x1: Math.max(indRectStart.px, pos.px), y1: Math.max(indRectStart.py, pos.py) };
+    const c0x = Math.floor(indSelRect.x0 / IND_CELL), c0y = Math.floor(indSelRect.y0 / IND_CELL);
+    const c1x = Math.floor(indSelRect.x1 / IND_CELL), c1y = Math.floor(indSelRect.y1 / IND_CELL);
+    indSelSet = st.machines.filter(mm => mm.x + indSizeOf(mm.kind) - 1 >= c0x && mm.x <= c1x && mm.y + indSizeOf(mm.kind) - 1 >= c0y && mm.y <= c1y).map(mm => mm.id);
+  }
 }
 function indCvUp(){
-  if(indDrag && indDrag.moved){
-    if(IS_VIEWER){
-      /* viewer のレプリカ移動は見せかけ。確定は帯の indMoveMachine へ最終位置を送る */
-      const st = S.industry, m = st ? indMachineById(st, indDrag.id) : null;
-      if(m) indMoveMachine(indDrag.id, m.x, m.y);
-    } else save();
+  const st = S.industry;
+  if(indDrag){
+    const d = indDrag; indDrag = null;
+    /* 確定は owner の verb へ (viewer ではスタブが転送する)。置けない場所なら何も起きない */
+    if(d.active && (d.dx || d.dy) && st && indTargetsValid(st, d.origins, d.dx, d.dy)) indMoveMachines(d.ids, d.dx, d.dy);
+    renderPanel();
+    return;
   }
-  if(indDrag) renderPanel();
-  indDrag = null;
+  if(indRectStart){
+    const start = indRectStart, wasRect = !!indSelRect;
+    indRectStart = null; indSelRect = null;
+    if(wasRect){
+      if(indSelSet.length === 1) indSelM = indSelSet[0];
+      else if(indSelSet.length > 1) indSelM = -1;
+      indSelL = -1;
+    } else if(st){
+      const li = indLinkAt(st, start.px, start.py);
+      indSelL = li; indSelM = -1; indSelSet = [];
+    }
+    renderPanel();
+  }
+}
+function indCvCancel(){ indDrag = null; indRectStart = null; indSelRect = null; }
+function indCvLeave(){ if(!indDrag && !indRectStart) indHover = null; }
+function indClearSel(){ indSelSet = []; indSelM = -1; indSelL = -1; renderPanel(); }
+function indDeleteSelUI(){
+  if(!indSelSet.length) return;
+  indDeleteMachines(indSelSet.slice());
+  indSelSet = []; indSelM = -1;
+  renderPanel();
+}
+/* Esc = ジェスチャ/選択のキャンセル、Delete = 選択中の機械を消す (工業タブ表示中だけ) */
+let indKeysBound = false;
+function indBindKeys(){
+  if(indKeysBound) return; indKeysBound = true;
+  document.addEventListener("keydown", (ev) => {
+    if(!document.getElementById("indCv")) return;
+    const t = ev.target as HTMLElement | null;
+    if(t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
+    if(ev.key === "Escape"){
+      if(indDrag){ indDrag = null; renderPanel(); }
+      else if(indWireFrom >= 0){ indWireFrom = -1; renderPanel(); }
+      else if(indPal){ indPal = null; renderPanel(); }
+      else if(indSelSet.length || indSelM >= 0 || indSelL >= 0) indClearSel();
+    } else if((ev.key === "Delete" || ev.key === "Backspace") && !ev.metaKey && !ev.ctrlKey && !ev.altKey){
+      if(indSelSet.length > 1) indDeleteSelUI();
+      else if(indSelM >= 0){ indDeleteMachine(indSelM); indSelSet = []; }
+    }
+  });
 }
 
+/* 移動先・配置先のプレビュー: 点線枠＋淡い地＋グリフ。可否で色が変わる */
+function indDrawGhost(ctx, kind: string, cx: number, cy: number, ok: boolean){
+  const size = indSizeOf(kind);
+  const x = cx * IND_CELL, y = cy * IND_CELL, w = size * IND_CELL;
+  ctx.fillStyle = ok ? "rgba(78,201,176,0.10)" : "rgba(217,83,79,0.10)";
+  ctx.fillRect(x, y, w, w);
+  ctx.strokeStyle = ok ? "#4EC9B0" : "#D9534F"; ctx.lineWidth = 2; ctx.setLineDash([7, 5]);
+  ctx.strokeRect(x + 1.5, y + 1.5, w - 3, w - 3);
+  ctx.setLineDash([]);
+  const ph = IND_PH[kind];
+  if(ph){
+    ctx.fillStyle = ph.col; ctx.globalAlpha = 0.55;
+    ctx.font = "700 " + (ph.glyph.length > 1 ? 20 : 28) + "px sans-serif";
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText(ph.glyph, x + w / 2, y + w / 2);
+    ctx.globalAlpha = 1;
+  }
+}
 /* ---- 描画（流れ区間=実線＋流れる点、猫区間=点線。UX §3.2） ---- */
 let indAnimOn = false;
 function indDraw(){
@@ -1200,8 +1308,56 @@ function indDraw(){
       ctx.fillText("副産物 " + Math.floor(m.by || 0), x + 6, y + hgt - 13);
     }
   }
+  /* ---- 操作プレビュー（範囲選択・ホバー・配置ゴースト・配線・ドラッグ先） ---- */
+  if(indSelSet.length > 1 || (indSelSet.length === 1 && indSelSet[0] !== indSelM)){
+    ctx.strokeStyle = "#007ACC"; ctx.lineWidth = 2; ctx.setLineDash([]);
+    for(const id of indSelSet){
+      const mm = indMachineById(st, id); if(!mm) continue;
+      const ms2 = indSizeOf(mm.kind);
+      ctx.strokeRect(mm.x * IND_CELL + 2.5, mm.y * IND_CELL + 2.5, ms2 * IND_CELL - 5, ms2 * IND_CELL - 5);
+    }
+  }
+  if(indHover && !indDrag && !indSelRect && !indPal){
+    ctx.fillStyle = "rgba(255,255,255,0.05)";
+    ctx.fillRect(indHover.cx * IND_CELL, indHover.cy * IND_CELL, IND_CELL, IND_CELL);
+  }
+  if(indPal && indPal !== "wire" && indPal !== "del" && indHover && !indDrag){
+    const size = indSizeOf(indPal);
+    const ok = indHover.cx >= 0 && indHover.cy >= 0 && indHover.cx + size <= g.w && indHover.cy + size <= g.h
+      && !indOccupied(st, indHover.cx, indHover.cy, size) && indKindUnlocked(indPal);
+    indDrawGhost(ctx, indPal, indHover.cx, indHover.cy, ok);
+  }
+  if(indWireFrom >= 0 && indHover){
+    const from = indMachineById(st, indWireFrom);
+    if(from){
+      const c0 = indCenter(from);
+      const hov = indMachineAt(st, indHover.cx, indHover.cy);
+      const ok = !!hov && hov.id !== from.id && indCanLink(st, from, hov);
+      ctx.strokeStyle = ok ? "#4EC9B0" : "#969696"; ctx.lineWidth = 2; ctx.setLineDash([6, 4]);
+      ctx.beginPath(); ctx.moveTo(c0.x * IND_CELL, c0.y * IND_CELL); ctx.lineTo(indHover.px, indHover.py); ctx.stroke();
+      ctx.setLineDash([]);
+    }
+  }
+  if(indDrag && indDrag.active){
+    const ok = indTargetsValid(st, indDrag.origins, indDrag.dx, indDrag.dy);
+    for(const o of indDrag.origins){
+      const mm = indMachineById(st, o.id); if(!mm) continue;
+      indDrawGhost(ctx, mm.kind, o.x + indDrag.dx, o.y + indDrag.dy, ok);
+    }
+  }
+  if(indSelRect){
+    ctx.fillStyle = "rgba(0,122,204,0.12)";
+    ctx.fillRect(indSelRect.x0, indSelRect.y0, indSelRect.x1 - indSelRect.x0, indSelRect.y1 - indSelRect.y0);
+    ctx.strokeStyle = "#007ACC"; ctx.lineWidth = 1; ctx.setLineDash([5, 4]);
+    ctx.strokeRect(indSelRect.x0 + 0.5, indSelRect.y0 + 0.5, indSelRect.x1 - indSelRect.x0 - 1, indSelRect.y1 - indSelRect.y0 - 1);
+    ctx.setLineDash([]);
+  }
+  const wantCursor = indDrag && indDrag.active ? "grabbing" : (indPal || indWireFrom >= 0) ? "crosshair"
+    : indHover && indMachineAt(st, indHover.cx, indHover.cy) ? "grab" : "default";
+  if(cv.style.cursor !== wantCursor) cv.style.cursor = wantCursor;
   if(!indAnimOn){
     indAnimOn = true;
+    indBindKeys();
     const loop = () => {
       if(!document.getElementById("indCv")){ indAnimOn = false; return; }
       indDraw();
@@ -1387,6 +1543,9 @@ function industryPanelHTML(){
   if(indWireFrom >= 0){
     const wm = indMachineById(st, indWireFrom);
     detail += "🔗 " + (wm ? esc(IND_MACHINES[wm.kind].name) : "") + " の出口から配線中 — つなぎ先のマシンを押してね（黄色く光る相手にだけ引ける）";
+  } else if(indSelSet.length > 1){
+    detail += "<b>" + indSelSet.length + " 台を選択中</b>　どれかを掴むとまとめてドラッグ移動できます" +
+      "<div><button class='buybtn' onclick='indDeleteSelUI()'>選択した機械を全部消す</button> <button class='buybtn' onclick='indClearSel()'>選択を解除</button></div>";
   } else if(selM){
     const def = IND_MACHINES[selM.kind];
     const isPowKind = selM.kind === "panel" || selM.kind === "pole" || selM.kind === "gen" || selM.kind === "genbig";
@@ -1446,7 +1605,7 @@ function industryPanelHTML(){
   } else if(indPal && indPal !== "wire" && indPal !== "del"){
     detail += esc(IND_MACHINES[indPal].name) + " を置く場所を押してね（配置は無料）";
   } else {
-    detail += "マシンを押すと詳細が出ます。ドラッグで移動、パレットから置く、🔗で配線できます";
+    detail += "マシンはドラッグで移動、空き地をドラッグすると範囲選択、パレットから置く、🔗で配線できます";
   }
   detail += "</div>";
   h += "<div class='indwrap'>" + left + "<div class='indmain'>" +
@@ -1462,7 +1621,7 @@ function industryPanelHTML(){
     "<button class='" + (indVerify ? "on" : "") + "' onclick='indToggleVerify()'>検証モード</button>" +
     "<button onclick='indUndo()'" + (indUndoDepth() ? "" : " disabled") + ">↩ 元に戻す</button>" +
     "<button onclick='indResetLine()'>標準に戻す</button></div>" +
-    "<canvas id='indCv' width='" + (g.w * IND_CELL) + "' height='" + (g.h * IND_CELL) + "' style='width:100%;height:auto;display:block' onpointerdown='indCvDown(event)' onpointermove='indCvMove(event)' onpointerup='indCvUp()'></canvas>" +
+    "<canvas id='indCv' width='" + (g.w * IND_CELL) + "' height='" + (g.h * IND_CELL) + "' style='width:100%;height:auto;display:block' onpointerdown='indCvDown(event)' onpointermove='indCvMove(event)' onpointerup='indCvUp()' onpointercancel='indCvCancel()' onpointerleave='indCvLeave()'></canvas>" +
     detail + pal + "</div></div>";
   return h;
 }
